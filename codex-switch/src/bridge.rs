@@ -14,6 +14,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+mod startup;
+pub(crate) use startup::preflight;
+
 const MAX_CONTROL: u64 = 64 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -27,7 +30,7 @@ struct Installation {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     version: u32,
-    proxy_pid: u32,
+    pub(crate) proxy_pid: u32,
     home: PathBuf,
     port: u16,
     capability: String,
@@ -103,10 +106,9 @@ pub(crate) fn registered_sessions(store: &Store) -> Result<Vec<Session>> {
         return Ok(Vec::new());
     }
     let mut result = Vec::new();
-    let live: HashMap<u32, Option<PathBuf>> = win::processes()
-        .into_iter()
-        .map(|p| (p.pid, p.path))
-        .collect();
+    let snapshot = win::processes();
+    let live: HashMap<u32, &win::ProcessEntry> = snapshot.iter().map(|p| (p.pid, p)).collect();
+    let mut seen = HashSet::new();
     for entry in std::fs::read_dir(directory)?.flatten() {
         if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
@@ -118,7 +120,7 @@ pub(crate) fn registered_sessions(store: &Store) -> Result<Vec<Session>> {
             continue;
         };
         let process = live.get(&session.proxy_pid);
-        let reused = process.and_then(|p| p.as_ref()).is_some_and(|p| {
+        let reused = process.and_then(|p| p.path.as_ref()).is_some_and(|p| {
             !codex::is_bridge(p)
                 && std::env::current_exe()
                     .ok()
@@ -131,6 +133,9 @@ pub(crate) fn registered_sessions(store: &Store) -> Result<Vec<Session>> {
             continue;
         }
         if session.version != 1 || !same_home(&session.home, &store.codex_home) {
+            continue;
+        }
+        if !seen.insert(session.proxy_pid) {
             continue;
         }
         result.push(session);
@@ -187,20 +192,115 @@ fn managed_wrapper(store: &Store, path: &Path) -> bool {
         })
 }
 
-pub fn install(store: &Store) -> Result<PathBuf> {
+/// Commit only after connection succeeds. Failed attempts restore only values
+/// still owned by this attempt, never a newer setting written by another actor.
+pub struct InstallationGuard {
+    config_path: PathBuf,
+    previous_config: Option<Vec<u8>>,
+    previous_user: Option<String>,
+    previous_process: Option<std::ffi::OsString>,
+    written_config: Option<Vec<u8>>,
+    written_user: Option<String>,
+    wrapper: PathBuf,
+    armed: bool,
+}
+
+impl InstallationGuard {
+    pub fn wrapper(&self) -> &Path {
+        &self.wrapper
+    }
+
+    pub fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        match result {
+            Ok(value) => {
+                self.armed = false;
+                Ok(value)
+            }
+            Err(error) => match self.rollback() {
+                Ok(()) => Err(error),
+                Err(restore) => Err(anyhow::anyhow!("{error:#}；恢复启动设置失败：{restore:#}")),
+            },
+        }
+    }
+
+    pub fn commit(mut self) {
+        self.armed = false;
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        self.armed = false;
+        if std::env::var_os("CODEX_CLI_PATH").as_deref() == Some(self.wrapper.as_os_str()) {
+            match &self.previous_process {
+                Some(value) => std::env::set_var("CODEX_CLI_PATH", value),
+                None => std::env::remove_var("CODEX_CLI_PATH"),
+            }
+        }
+        let user_result = if let Some(written) = &self.written_user {
+            match read_user_override() {
+                Ok(current) if current.as_ref() == Some(written) => {
+                    write_user_override(self.previous_user.as_deref())
+                }
+                Ok(_) => Ok(()), // A newer/external override belongs to its writer.
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(())
+        };
+        let config_result = (|| -> Result<()> {
+            if let Some(written) = &self.written_config {
+                if std::fs::read(&self.config_path).ok().as_ref() == Some(written) {
+                    match &self.previous_config {
+                        Some(bytes) => {
+                            win::write_atomic(&self.config_path, bytes)?;
+                            win::protect_private_path(&self.config_path)?;
+                        }
+                        None => std::fs::remove_file(&self.config_path)?,
+                    }
+                }
+            }
+            Ok(())
+        })();
+        user_result.and(config_result)
+    }
+}
+
+impl Drop for InstallationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.rollback();
+        }
+    }
+}
+
+pub fn install(store: &Store) -> Result<InstallationGuard> {
     let directory = store.root.join("bridge");
     std::fs::create_dir_all(&directory)?;
     win::protect_private_path(&directory)?;
     let config_path = directory.join("install.json");
-    let existing = std::fs::read(&config_path)
-        .ok()
-        .map(|b| serde_json::from_slice::<Installation>(&b))
+    let previous_config = match std::fs::read(&config_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let existing = previous_config
+        .as_ref()
+        .map(|b| serde_json::from_slice::<Installation>(b))
         .transpose()?;
     let previous = read_user_override()?;
     let runtime = directory.join(format!("runtime-{}", build_id()?));
     std::fs::create_dir_all(&runtime)?;
     win::protect_private_path(&runtime)?;
     let wrapper = runtime.join("codex-switch-bridge.exe");
+    let mut transaction = InstallationGuard {
+        config_path: config_path.clone(),
+        previous_config,
+        previous_user: previous.clone(),
+        previous_process: std::env::var_os("CODEX_CLI_PATH"),
+        written_config: None,
+        written_user: None,
+        wrapper: wrapper.clone(),
+        armed: true,
+    };
     let previous_cli_override = existing
         .as_ref()
         .map(|c| c.previous_cli_override.clone())
@@ -213,20 +313,10 @@ pub fn install(store: &Store) -> Result<PathBuf> {
     {
         bail!("用户 CLI 设置已被其他程序修改，未覆盖；请先确认 CODEX_CLI_PATH 设置");
     }
-    let real_cli = std::env::var_os("CODEX_SWITCH_REAL_CLI")
-        .map(PathBuf::from)
-        .or_else(|| {
-            previous_cli_override
-                .as_ref()
-                .map(PathBuf::from)
-                .filter(|p| p.is_file() && !codex::is_bridge(p))
-        })
-        .or_else(codex::desktop_cli)
-        .or_else(|| existing.as_ref().map(|i| i.real_cli.clone()))
-        .context("找不到原版 codex.exe，未更改环境设置")?;
-    if codex::is_bridge(&real_cli) {
-        bail!("原版 CLI 不能指向无感桥接器自身");
-    }
+    let real_cli = resolve_cli(
+        previous_cli_override.as_deref(),
+        existing.as_ref().map(|i| i.real_cli.as_path()),
+    )?;
     let source = std::env::current_exe()?;
     if !same_home(&source, &wrapper) {
         // Windows locks a running executable. Re-enabling the same build needs no replacement.
@@ -241,16 +331,20 @@ pub fn install(store: &Store) -> Result<PathBuf> {
         real_cli,
         previous_cli_override,
     };
-    win::write_atomic(&config_path, &serde_json::to_vec_pretty(&config)?)?;
+    let bytes = serde_json::to_vec_pretty(&config)?;
+    transaction.written_config = Some(bytes.clone());
+    win::write_atomic(&config_path, &bytes)?;
     win::protect_private_path(&config_path)?;
     if previous
         .as_deref()
         .is_none_or(|p| !same_home(Path::new(p), &wrapper))
     {
-        write_user_override(Some(wrapper.to_string_lossy().as_ref()))?;
+        let value = wrapper.to_string_lossy().into_owned();
+        transaction.written_user = Some(value.clone());
+        write_user_override(Some(&value))?;
     }
     std::env::set_var("CODEX_CLI_PATH", &wrapper);
-    Ok(wrapper)
+    Ok(transaction)
 }
 
 pub fn uninstall(store: &Store) -> Result<()> {
@@ -357,36 +451,41 @@ struct Proxy {
     external_account: Option<String>,
     external_token: Option<String>,
     applying: bool,
+    auth_notifications: Vec<Value>,
     next_id: u64,
     session_path: PathBuf,
 }
 
 pub fn run_proxy(arguments: Vec<String>) -> Result<i32> {
     let store = Store::discover()?;
+    let real_cli = resolved_cli(&store)?;
+    codex::validate_executable(&real_cli)?;
+    run_resolved_proxy(store, real_cli, arguments)
+}
+
+fn resolve_cli(previous: Option<&str>, cached: Option<&Path>) -> Result<PathBuf> {
+    let explicit = std::env::var_os("CODEX_SWITCH_REAL_CLI")
+        .map(PathBuf::from)
+        .or_else(|| previous.map(PathBuf::from));
+    codex::resolve_runtime(explicit.as_deref(), cached)
+}
+
+/// Shared by proxy startup and the pre-restart check. Saved paths are hints,
+/// never an exemption from the executable/runtime checks.
+pub(crate) fn resolved_cli(store: &Store) -> Result<PathBuf> {
     let configured = std::fs::read(store.root.join("bridge/install.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<Installation>(&b).ok());
-    let saved_override = configured
-        .as_ref()
-        .filter(|c| c.previous_cli_override.is_some())
-        .map(|c| c.real_cli.clone());
-    let real_cli = std::env::var_os("CODEX_SWITCH_REAL_CLI")
-        .map(PathBuf::from)
-        .or(saved_override)
-        .or_else(codex::desktop_cli)
-        .or_else(|| configured.map(|c| c.real_cli))
-        .context("找不到原版 codex.exe，请重新启用无感换号")?;
-    if codex::is_bridge(&real_cli) {
-        bail!("拒绝递归启动桥接器");
-    }
-    let serve = arguments.iter().any(|a| a == "app-server")
-        && !arguments.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "generate-ts" | "generate-json-schema" | "daemon" | "proxy"
-            )
-        })
-        && !arguments.iter().any(|a| a == "--listen");
+    resolve_cli(
+        configured
+            .as_ref()
+            .and_then(|c| c.previous_cli_override.as_deref()),
+        configured.as_ref().map(|c| c.real_cli.as_path()),
+    )
+}
+
+fn run_resolved_proxy(store: Store, real_cli: PathBuf, arguments: Vec<String>) -> Result<i32> {
+    let serve = startup::is_stdio_server(&arguments);
     let mut command = Command::new(&real_cli);
     command
         .args(&arguments)
@@ -458,6 +557,7 @@ pub fn run_proxy(arguments: Vec<String>) -> Result<i32> {
         external_account: None,
         external_token: None,
         applying: false,
+        auth_notifications: Vec::new(),
         next_id: 0,
         session_path,
     };
@@ -710,6 +810,18 @@ impl Proxy {
             return self.send(&response);
         }
         self.observe(&value);
+        // Desktop reacts immediately to auth changes. Do not expose a target
+        // login that has not yet been verified/committed, or a failed attempt
+        // that is about to roll back.
+        if self.applying
+            && matches!(
+                value.get("method").and_then(Value::as_str),
+                Some("account/updated" | "account/login/completed")
+            )
+        {
+            self.auth_notifications.push(value);
+            return Ok(());
+        }
         output(&value)
     }
 
@@ -832,18 +944,30 @@ impl Proxy {
         let previous_account = old_identity.account_id;
         let target = token_params(&prepared.target_bytes)?;
         self.applying = true;
+        self.auth_notifications.clear();
         let result = self
             .login(&target)
             .and_then(|_| Prepared::load(&self.store, id)?.commit(&self.store));
         if let Err(error) = result {
+            self.auth_notifications.clear();
             let restored = self.login(&previous);
             self.applying = false;
             restored.context("切换失败，恢复后台账号也失败；请检查当前登录状态")?;
             self.external_account = Some(previous_account);
+            self.flush_auth_notifications()?;
             return Err(error);
         }
         self.applying = false;
         self.external_account = Some(id.to_owned());
+        self.flush_auth_notifications()
+            .context("账号已提交切换，但通知客户端失败，请检查客户端连接")?;
+        Ok(())
+    }
+
+    fn flush_auth_notifications(&mut self) -> Result<()> {
+        for value in self.auth_notifications.drain(..) {
+            output(&value)?;
+        }
         Ok(())
     }
 

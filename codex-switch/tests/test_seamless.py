@@ -49,8 +49,10 @@ class Fixture:
             (self.home / "config.toml").write_text(config, encoding="utf-8")
         self.env = dict(os.environ, CODEX_HOME=str(self.home), CODEX_SWITCH_DATA_HOME=str(self.data),
                         CODEX_SWITCH_REAL_CLI=str(real),
+                        CODEX_SWITCH_FIXTURE_AUTH_DELAY="1",
                         CODEX_SWITCH_SETTINGS_FILE=str(self.path / "user-setting.json"))
         self.processes = []
+        self.auth_updates = []
         self.start()
 
     def start(self):
@@ -65,6 +67,8 @@ class Fixture:
                 try:
                     v = json.loads(line)
                     assert not str(v.get("id", "")).startswith("codex-switch:"), "internal RPC leaked"
+                    if v.get("method") == "account/updated":
+                        self.auth_updates.append((v["params"].get("fixtureAccount"), self.active()))
                     messages.put(v)
                 except Exception as e:
                     errors.append(str(e))
@@ -155,6 +159,8 @@ def run():
             f.cli("switch", "b")
             assert f.active() == "b"
             f.turn(); f.idle()
+            assert f.auth_updates == [("b", "b")], f.auth_updates
+            print("PASS: Desktop receives auth notification only after verified disk/index commit")
             records = [json.loads(line) for line in (f.home / "requests.jsonl").read_text().splitlines()]
             assert [r["account"] for r in records] == ["a", "b"]
             assert {r["pid"] for r in records} == {backend}
@@ -175,9 +181,11 @@ def run():
             f.idle(); assert f.active() == "a"
             print("PASS: cancelling queue leaves credentials and backend unchanged")
             for target in ["reject", "bad-read"]:
+                before = len(f.auth_updates)
                 assert not f.control("switch", target)["ok"]
                 assert f.active() == "a"
                 f.turn(); f.idle()
+                assert all(a == disk == "a" for a, disk in f.auth_updates[before:]), f.auth_updates
                 assert json.loads((f.home / "requests.jsonl").read_text().splitlines()[-1])["account"] == "a"
             print("PASS: login rejection and backend verification failure roll back")
             index = f.data / "index.json"

@@ -64,6 +64,7 @@ pub(super) fn tick(app: &mut App) -> bool {
         }
     }
     let available = app.visible
+        && !app.dialog_motion.animating()
         && !app.tray_hidden
         && app.anim.is_none()
         && app.busy.is_none()
@@ -86,6 +87,7 @@ pub(super) fn tick(app: &mut App) -> bool {
                 error: None,
                 focus: 1,
             });
+            dialogs_ui::open(app, dialogs_ui::Kind::Update);
             settings_ui::set_edits_visible(app, false);
             changed = true;
         }
@@ -143,8 +145,16 @@ fn dismiss(app: &mut App) {
             return;
         }
     }
+    if !dialogs_ui::close(app, dialogs_ui::Kind::Update) {
+        dismiss_immediately(app);
+    }
+}
+pub(super) fn dismiss_immediately(app: &mut App) {
+    dialogs_ui::stop(app, dialogs_ui::Kind::Update);
     app.updates.dialog = None;
-    settings_ui::set_edits_visible(app, true);
+    if !app.dialog_motion.closing(dialogs_ui::Kind::Settings) {
+        settings_ui::set_edits_visible(app, true);
+    }
 }
 fn begin_download(app: &mut App) {
     if app.updates.download.is_some() {
@@ -192,6 +202,9 @@ pub(super) fn clicked(app: &mut App, x: i32, y: i32) {
 pub(super) fn keyboard(app: &mut App, key: u32) -> bool {
     if app.updates.dialog.is_none() {
         return false;
+    }
+    if app.dialog_motion.animating() {
+        return true;
     }
     if app.updates.download.is_some() {
         return true;

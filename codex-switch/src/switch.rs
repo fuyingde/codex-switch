@@ -33,7 +33,22 @@ pub fn switch_with_progress(
     crate::connection::ensure(store, progress)?;
     let sessions = crate::bridge::sessions(store)?;
     if sessions.len() > 1 {
-        bail!("发现多个使用同一 Codex 目录的后台，暂不支持同时切换；请只保留一个 Desktop 后台。");
+        let details = sessions
+            .iter()
+            .map(|session| {
+                let backend = session
+                    .request("status", None)
+                    .ok()
+                    .and_then(|status| status["backendPid"].as_u64())
+                    .unwrap_or(0);
+                format!("代理 {} / 后台 {backend}", session.proxy_pid)
+            })
+            .collect::<Vec<_>>()
+            .join("；");
+        bail!(
+            "检测到 {} 个已就绪的 Codex 后台，账号未改动。请把进程编号发给开发者排查：{details}",
+            sessions.len()
+        );
     }
     if let Some(session) = sessions.first() {
         let result = session.request("switch", Some(&prepared.target.id))?;

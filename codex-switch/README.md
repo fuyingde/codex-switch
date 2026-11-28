@@ -31,7 +31,7 @@ cargo build --release --locked
 powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1
 ```
 
-原文件被占用时，脚本另存为带版本号的 EXE，不结束正在运行的进程。
+每次运行打包脚本默认先将补丁版本号加 1，并同步更新 `Cargo.toml` 和 `Cargo.lock`；需要指定正式版本时可传入 `-Version 0.5.26`。界面、EXE 版本资源和成品文件名使用同一版本。原文件被占用时另存成品，不结束正在运行的进程。
 
 ## 测试
 
@@ -41,7 +41,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1
 cargo test --offline --locked
 cargo build --offline --locked --bin codex-switch --examples
 python -B tests/test_seamless.py
+python -B tests/test_launcher_lifetime.py
 python -B tests/test_connection.py
+python -B tests/test_readiness.py
+python -B tests/test_runtime.py
+python -B tests/test_startup.py
 python -B tests/test_usage.py
 python -B tests/test_update.py
 ```
@@ -69,13 +73,29 @@ python -B tests/check_portable.py target/release/codex-switch.exe
 
 ## 后台桥接
 
+自动发现桌面运行目录时，必须同时存在 `codex.exe`、`codex-code-mode-host.exe`、`codex-command-runner.exe` 和 `codex-windows-sandbox-setup.exe`，才参与按程序修改时间排序。目录名不作为版本号。安装桥接、代理启动与子后台启动都会校验运行目录；客户端更新后缓存路径失效时重新发现完整候选，找不到可用程序时报告原因并保留当前客户端与账号凭据。用户明确指定的独立 CLI 和隔离测试假程序不要求桌面辅助组件。
+
 程序启动时检查后台连接。已就绪且协议兼容时复用现有桥接器；首次接入或确实缺失连接时自动接通，必要时重新打开 Codex。短暂状态超时不会触发客户端重启。
+
+已登记且可响应但尚未就绪的后台视为仍在初始化，等待后仍未就绪则报告失败并保留当前客户端；仅明确协议不兼容时进入升级接通流程。界面自动接通只尝试一次，之后每 30 秒只读检查状态，连接迟到就绪时也会恢复顶部标记。手动切号结束后立即只读复核，不再因首次连接失败长期停留在「待就绪」。
+
+大界面顶部连接状态区域可点击，未连接时主动尝试接通，已连接时重新检查并复用正常后台；连接期间禁止重复请求。若自动拉起失败，可以先手动打开 Codex，再点击这里重试，不需要重新启动切号器。每次手动尝试完成后仍回到只读健康检查，不循环重开客户端。
+
+设置、确认、登录及更新弹窗使用约 160 毫秒的淡入淡出，关闭动画完成后才释放弹窗资源。确认切号后弹窗保持显示，按钮变为「正在切换」并禁止重复操作；排队时显示等待进度，后台验证切换成功后淡出，失败则在原弹窗保留错误并允许重试。
 
 桥接程序保存在 `%LOCALAPPDATA%\CodexSwitch\bridge\`，通过 `CODEX_CLI_PATH` 接入原版后台，不修改 Codex 安装文件。连接就绪依据 `initialize` 成功响应。
 
-正常切号通过原版后台认证接口执行，核对后台实际认证信息后提交本地凭据和账号列表。已有当前轮时排队，并暂缓新的 `turn/start`，待全部当前轮结束再切换。失败时回滚，正常切换保持客户端窗口和后台进程运行。
+启动配置输出、帮助、版本及后台子命令按一次性命令透传，保留原始输出、错误和退出码。默认 stdio、`--listen stdio://` 与 `--listen=stdio://` 共用无感桥接，其他传输方式由原版后台处理。
 
-控制接口只监听随机的 `127.0.0.1` 端口，并要求随机访问密钥。多个后台同时使用同一 Codex 目录时拒绝切换。
+需要重新接通时，先在目标 Codex 目录执行启动配置检查（最多 30 秒、输出上限 1 MiB），检查失败保留当前客户端。接通失败恢复本轮修改前的启动设置和桥接配置；其他程序在此期间写入的新设置不覆盖。已就绪且协议兼容的连接继续复用，不重复执行启动检查。
+
+正常切号通过原版后台认证接口执行，核对后台实际认证信息后提交本地凭据和账号列表。已有当前轮时排队，并暂缓新的 `turn/start`，待全部当前轮结束再切换。失败时回滚，正常切换保持客户端窗口和后台进程运行。添加账号可用默认浏览器或默认浏览器的私密窗口完成新账号登录；私密窗口支持 Edge、Chrome、Firefox、Brave、Opera、Vivaldi 和 Chromium。
+
+切号期间的账号变化通知在后台认证验证和本地提交成功后才转发给客户端；失败回滚时丢弃目标账号的中间通知，通知客户端恢复后的账号状态。
+
+控制接口只监听随机的 `127.0.0.1` 端口，并要求随机访问密钥。同一桥接进程的重复登记只计算一次。多个已就绪的后台同时使用同一 Codex 目录时，拒绝切换并显示代理、后台和宿主进程编号，便于排查；不会仅按窗口数量推断后台数量。
+
+更新切号器仍复用已就绪且兼容的旧桥接器，不强制重启客户端；新桥接器的通知时序修正，在 Codex 下次正常启动并加载新版桥接器后生效。
 
 ## 常用命令
 

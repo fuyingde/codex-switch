@@ -326,7 +326,7 @@ fn command_usage() -> Result<()> {
                     describe_usage(value.weekly_remaining, value.weekly_resets_at, false)
                 );
                 println!(
-                    "  可重置次数: {}",
+                    "  重置卡: {}张",
                     value
                         .reset_credits
                         .map(|count| count.to_string())

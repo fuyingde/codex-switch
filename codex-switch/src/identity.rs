@@ -84,13 +84,25 @@ pub fn parse_auth_json(bytes: &[u8]) -> Result<Identity> {
         .and_then(|claims| claims.get("email"))
         .and_then(|value| value.as_str())
         .map(str::to_owned);
-    let plan = auth
-        .and_then(|auth| auth.get("chatgpt_plan_type"))
+    // JWT claims may lag behind an account downgrade/upgrade.  Prefer the
+    // refreshed access-token claims when present; retain ID-token fallback for
+    // older credential formats.
+    let access_claims = tokens
+        .get("access_token")
         .and_then(|value| value.as_str())
+        .and_then(jwt_payload);
+    let plan = [access_claims.as_ref(), claims.as_ref()]
+        .into_iter()
+        .filter_map(|claims| claims.and_then(|claims| claims.get("https://api.openai.com/auth")))
+        .find_map(|auth| auth.get("chatgpt_plan_type").and_then(|v| v.as_str()))
         .map(|value| value.to_ascii_lowercase());
-    let active_until = auth
-        .and_then(|auth| auth.get("chatgpt_subscription_active_until"))
-        .and_then(|value| value.as_str())
+    let active_until = [access_claims.as_ref(), claims.as_ref()]
+        .into_iter()
+        .filter_map(|claims| claims.and_then(|claims| claims.get("https://api.openai.com/auth")))
+        .find_map(|auth| {
+            auth.get("chatgpt_subscription_active_until")
+                .and_then(|v| v.as_str())
+        })
         .and_then(date_part);
 
     Ok(Identity {
@@ -176,5 +188,24 @@ mod tests {
         let identity = parse_auth_json(json.as_bytes()).unwrap();
         assert_eq!(identity.plan.as_deref(), Some("pro"));
         assert_eq!(identity.active_until.as_deref(), Some("2026-11-20"));
+    }
+
+    #[test]
+    fn prefers_current_access_token_plan_over_stale_id_token_plan() {
+        use base64::Engine as _;
+        let encode = |plan: &str| {
+            let claims = serde_json::json!({"https://api.openai.com/auth": {
+                "chatgpt_account_id":"acct-1", "chatgpt_plan_type":plan
+            }});
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&claims).unwrap())
+        };
+        let id = format!("{HEADER}.{}.sig", encode("plus"));
+        let access = format!("{HEADER}.{}.sig", encode("free"));
+        let json = format!(r#"{{"tokens":{{"id_token":"{id}","access_token":"{access}"}}}}"#);
+        assert_eq!(
+            parse_auth_json(json.as_bytes()).unwrap().plan.as_deref(),
+            Some("free")
+        );
     }
 }

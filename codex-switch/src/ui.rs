@@ -1,6 +1,8 @@
 //! 原生 Win32 窗口，使用 Direct2D / DirectWrite 绘制界面。
 //! 切号逻辑独立于绘制层，不依赖 WebView 或额外运行时。
 
+#[path = "ui_dialogs.rs"]
+mod dialogs_ui;
 #[path = "ui_render.rs"]
 mod rendering;
 #[path = "ui_settings.rs"]
@@ -51,9 +53,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const WIDTH: i32 = 1200;
 const HEIGHT: i32 = 760;
 const MIN_HEIGHT: i32 = 350;
-const COMPACT_WIDTH: i32 = 350;
-const COMPACT_CARD: i32 = 92;
-const COMPACT_HEADER: i32 = 216;
+const COMPACT_WIDTH: i32 = 440;
+const COMPACT_CARD: i32 = 108;
+const COMPACT_HEADER: i32 = 184;
 const COMPACT_TITLE: i32 = 54;
 const COMPACT_FOOTER: i32 = 54;
 const COMPACT_MAX_HEIGHT: i32 = 800;
@@ -61,12 +63,13 @@ const TITLE_BAR: i32 = 56;
 const TOOLBAR_TOP: i32 = 72;
 const TOOLBAR_HEIGHT: i32 = 42;
 const TABLE_TOP: i32 = 132;
-const HEADER_ROW: i32 = 44;
+const HEADER_ROW: i32 = 64;
 const DATA_ROW: i32 = 72;
 const FOOTER: i32 = 52;
 const TIMER_ID: usize = 1;
 const TIMER_INTERVAL: u32 = 80;
 const ANIM_MS: u64 = 180;
+const CONTEXT_MENU_ANIM_MS: u64 = 160;
 const WM_DATA: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
 const WM_SHOW_INSTANCE: u32 = WM_APP + 3;
@@ -77,25 +80,31 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-const CARD: u32 = rgb(250, 250, 247);
-const LINE: u32 = rgb(228, 226, 220);
-const TEXT: u32 = rgb(36, 40, 36);
-const MUTED: u32 = rgb(116, 122, 117);
-const ACCENT: u32 = rgb(49, 119, 97);
-const TRACK: u32 = rgb(230, 231, 227);
+const CARD: u32 = rgb(250, 251, 253);
+const LINE: u32 = rgb(226, 232, 240);
+const TEXT: u32 = rgb(30, 41, 59);
+const MUTED: u32 = rgb(107, 114, 128);
+const ACCENT: u32 = rgb(37, 99, 235);
+const ACCENT_DEEP: u32 = rgb(29, 78, 216);
+const TRACK: u32 = rgb(226, 232, 240);
+const QUOTA_FILL: u32 = rgb(0, 177, 118);
 const GREEN: u32 = rgb(54, 152, 107);
 const QUOTA_ORANGE: u32 = rgb(213, 139, 39);
-const QUOTA_RED: u32 = rgb(212, 77, 71);
-const WINDOW_BORDER: u32 = rgb(207, 212, 206);
-const SAGE: u32 = rgb(232, 243, 236);
-const HOVER: u32 = rgb(241, 244, 239);
+const QUOTA_RED: u32 = rgb(244, 67, 54);
+const WINDOW_BORDER: u32 = rgb(203, 213, 225);
+const ACCENT_SOFT: u32 = rgb(239, 246, 255);
+const HOVER: u32 = ACCENT_SOFT;
 const AMBER: u32 = rgb(195, 135, 39);
+const STATUS_ORANGE: u32 = rgb(255, 152, 0);
+const STATUS_GREEN: u32 = rgb(76, 175, 80);
+const STATUS_GRAY: u32 = rgb(145, 150, 145);
 
 struct RowView {
     id: String,
     label: String,
     plan: Option<String>,
     active_until: Option<String>,
+    quotas: Vec<usage::QuotaWindow>,
     is_active: bool,
     five_hour: Option<u8>,
     five_hour_reset: Option<i64>,
@@ -119,9 +128,13 @@ enum Message {
     },
 }
 
+struct ResetNotice {
+    id: String,
+    result: std::result::Result<usage::ResetCreditOutcome, String>,
+}
+
 struct Fonts {
     caption: Font,
-    compact_number: Font,
     title: Font,
     body: Font,
     small: Font,
@@ -147,13 +160,20 @@ struct App {
     dock_wait_for_pointer: bool,
     anim: Option<Anim>,
     confirm: Option<(Confirm, String)>,
+    confirm_running: bool,
+    confirm_error: Option<String>,
+    confirm_progress: Option<String>,
+    dialog_motion: dialogs_ui::Motion,
     busy: Option<String>,
     connecting: bool,
     connection_established: bool,
+    connection_probe_only: bool,
     connection_check: Option<Instant>,
     add_menu: bool,
+    add_menu_motion: Option<ContextMenuMotion>,
     context_row: Option<usize>,
     context_at: (i32, i32),
+    context_motion: Option<ContextMenuMotion>,
     hover_item: Option<HoverItem>,
     compact_hover: Option<CompactHit>,
     compact_left: i32,
@@ -164,6 +184,7 @@ struct App {
     compact_scroll: i32,
     compact_height_limit: i32,
     hover_row: Option<usize>,
+    locate_focus: Option<(String, Instant)>,
     refresh_active_minutes: u32,
     refresh_all_minutes: u32,
     usage_concurrency: u32,
@@ -172,6 +193,8 @@ struct App {
     settings: Option<settings_ui::SettingsDialog>,
     updates: updates_ui::State,
     usage_pending: HashSet<String>,
+    reset_keys: HashMap<String, String>,
+    usage_refresh_after_current: HashSet<String>,
     refresh_pending: HashSet<String>,
     refresh_failed: bool,
     last_all_refresh: Instant,
@@ -183,6 +206,8 @@ struct App {
     scale: f32,
     tx: Sender<Request>,
     rx: Receiver<Message>,
+    reset_tx: Sender<ResetNotice>,
+    reset_rx: Receiver<ResetNotice>,
     switch_tx: Sender<std::result::Result<SwitchNotice, String>>,
     switch_rx: Receiver<std::result::Result<SwitchNotice, String>>,
     login_pending: bool,
@@ -203,6 +228,32 @@ struct Anim {
     duration: Duration,
 }
 
+#[derive(Clone, Copy)]
+struct ContextMenuMotion {
+    start: Instant,
+    from_opacity: f32,
+    to_opacity: f32,
+    from_offset: f32,
+    to_offset: f32,
+}
+
+impl ContextMenuMotion {
+    fn values(self, now: Instant) -> (f32, f32) {
+        let progress = (now.saturating_duration_since(self.start).as_secs_f32()
+            / (CONTEXT_MENU_ANIM_MS as f32 / 1000.0))
+            .min(1.0);
+        let eased = progress * progress * (3.0 - 2.0 * progress);
+        (
+            self.from_opacity + (self.to_opacity - self.from_opacity) * eased,
+            self.from_offset + (self.to_offset - self.from_offset) * eased,
+        )
+    }
+
+    fn closing(self) -> bool {
+        self.to_opacity == 0.0
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum CloseAction {
@@ -216,6 +267,8 @@ enum CloseAction {
 enum Confirm {
     Switch,
     Delete,
+    DeleteBlocked,
+    ResetCredit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,16 +282,20 @@ enum CompactHit {
     Card(usize),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HoverItem {
+    Connection,
     AddRegister,
     AddLogin,
+    AddPrivateLogin,
     ContextRefresh,
     ContextSwitch,
+    ContextReset,
     ContextDelete,
 }
 
 struct Layout {
+    connection: RECT,
     refresh_all: RECT,
     shrink: RECT,
     privacy: RECT,
@@ -249,16 +306,18 @@ struct Layout {
     close: RECT,
     header: RECT,
     rows: Vec<RECT>,
-    switch: Vec<RECT>,
     locate: RECT,
     context_menu: Option<RECT>,
     context_refresh: RECT,
     context_switch: RECT,
+    context_reset: RECT,
     context_delete: RECT,
     menu: Option<RECT>,
     menu_register: RECT,
     menu_login: RECT,
+    menu_private_login: RECT,
     dialog: RECT,
+    dialog_warning: RECT,
     dialog_cancel: RECT,
     dialog_ok: RECT,
 }
@@ -319,6 +378,7 @@ unsafe fn run_inner() -> Result<()> {
     let (rows, homes, notice) = load_rows();
     let ui_settings = load_ui_settings();
     let (tx, rx, usage_control) = spawn_worker(ui_settings.usage_concurrency);
+    let (reset_tx, reset_rx) = mpsc::channel();
     let (switch_tx, switch_rx) = mpsc::channel();
     let (login_tx, login_rx) = mpsc::channel();
 
@@ -341,13 +401,20 @@ unsafe fn run_inner() -> Result<()> {
         dock_wait_for_pointer: false,
         anim: None,
         confirm: None,
+        confirm_running: false,
+        confirm_error: None,
+        confirm_progress: None,
+        dialog_motion: dialogs_ui::Motion::default(),
         busy: None,
         connecting: false,
         connection_established: false,
+        connection_probe_only: false,
         connection_check: Some(Instant::now()),
         add_menu: false,
+        add_menu_motion: None,
         context_row: None,
         context_at: (0, 0),
+        context_motion: None,
         hover_item: None,
         compact_hover: None,
         compact_left: ui_settings.compact_left,
@@ -358,6 +425,7 @@ unsafe fn run_inner() -> Result<()> {
         compact_scroll: 0,
         compact_height_limit: COMPACT_MAX_HEIGHT,
         hover_row: None,
+        locate_focus: None,
         refresh_active_minutes: ui_settings.active_minutes,
         refresh_all_minutes: ui_settings.all_minutes,
         usage_concurrency: ui_settings.usage_concurrency,
@@ -366,6 +434,8 @@ unsafe fn run_inner() -> Result<()> {
         settings: None,
         updates: updates_ui::State::load(),
         usage_pending: HashSet::new(),
+        reset_keys: HashMap::new(),
+        usage_refresh_after_current: HashSet::new(),
         refresh_pending: HashSet::new(),
         refresh_failed: false,
         last_all_refresh: Instant::now(),
@@ -377,6 +447,8 @@ unsafe fn run_inner() -> Result<()> {
         scale: 1.0,
         tx,
         rx,
+        reset_tx,
+        reset_rx,
         switch_tx,
         switch_rx,
         login_pending: false,
@@ -502,6 +574,12 @@ unsafe extern "system" fn window_proc(
         windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN if wparam == 27 => {
             let ptr = app_from(hwnd);
             if !ptr.is_null() {
+                if (*ptr).confirm.is_some()
+                    && !(*ptr).confirm_running
+                    && !(*ptr).dialog_motion.animating()
+                {
+                    close_confirmation(&mut *ptr);
+                }
                 dismiss_menus(&mut *ptr);
                 invalidate_rect(hwnd, std::ptr::null(), 0);
             }
@@ -611,6 +689,7 @@ unsafe extern "system" fn window_proc(
             let y = dip(app, screen_y - rect.top);
             let layout = layout(app);
             let over_button = point_in(&layout.shrink, x, y)
+                || point_in(&layout.connection, x, y)
                 || point_in(&layout.add, x, y)
                 || point_in(&layout.refresh_all, x, y)
                 || point_in(&layout.privacy, x, y)
@@ -687,8 +766,8 @@ unsafe extern "system" fn window_proc(
                 {
                     return 0;
                 }
-                app.context_row = None;
-                app.add_menu = false;
+                close_context_menu(app);
+                close_add_menu(app);
                 if app.compact_mode {
                     let limit = compact_max_scroll(app);
                     app.compact_scroll = (app.compact_scroll - (delta / 120) * 60).clamp(0, limit);
@@ -840,7 +919,7 @@ unsafe extern "system" fn window_proc(
             let app = app_from(hwnd);
             if !app.is_null() {
                 (*app).shadow = None;
-                settings_ui::close(&mut *app);
+                settings_ui::close_immediately(&mut *app);
             }
             if !app.is_null() {
                 let app = &*app;
@@ -940,12 +1019,11 @@ struct Scrollbar {
 
 fn list_scroll_metrics(app: &App) -> (i32, i32, i32, i32, i32) {
     if app.compact_mode {
-        let count = app.rows.iter().filter(|r| !r.is_active).count() as i32;
         (
             COMPACT_WIDTH,
-            COMPACT_HEADER,
+            compact_header_height(app),
             compact_height(app) - COMPACT_FOOTER,
-            count * COMPACT_CARD,
+            compact_list_content_height(app),
             app.compact_scroll,
         )
     } else {
@@ -953,7 +1031,7 @@ fn list_scroll_metrics(app: &App) -> (i32, i32, i32, i32, i32) {
             WIDTH,
             TABLE_TOP + HEADER_ROW,
             app.full_height - FOOTER,
-            app.rows.len() as i32 * DATA_ROW,
+            full_list_content_height(app),
             app.scroll,
         )
     }
@@ -1065,13 +1143,35 @@ fn drag_scrollbar(app: &mut App, y: i32) {
 fn locate_current(app: &mut App) {
     if let Some(index) = app.rows.iter().position(|row| row.is_active) {
         let visible = app.full_height - FOOTER - TABLE_TOP - HEADER_ROW;
-        app.scroll = (index as i32 * DATA_ROW - (visible - DATA_ROW) / 2).clamp(0, max_scroll(app));
+        let l = layout(app);
+        let top = l.rows[index].top - l.header.bottom + app.scroll;
+        let row_height = full_row_height(&app.rows[index]);
+        app.scroll = (top - (visible - row_height) / 2).clamp(0, max_scroll(app));
+        app.locate_focus = Some((app.rows[index].id.clone(), Instant::now()));
     }
+}
+
+fn tick_locate_focus(app: &mut App, now: Instant) -> bool {
+    let Some((_, start)) = &app.locate_focus else {
+        return false;
+    };
+    if app.compact_mode
+        || !app.visible
+        || app.tray_hidden
+        || now.saturating_duration_since(*start) >= Duration::from_millis(1600)
+    {
+        app.locate_focus = None;
+    }
+    true
 }
 
 fn account_at(app: &App, x: i32, y: i32) -> Option<usize> {
     if app.compact_mode {
-        if point_in(&box_rect(14, 62, COMPACT_WIDTH - 28, 144), x, y) {
+        if point_in(
+            &box_rect(14, 62, COMPACT_WIDTH - 28, compact_header_height(app) - 72),
+            x,
+            y,
+        ) {
             return app.rows.iter().position(|r| r.is_active);
         }
         compact_row_at(app, x, y)
@@ -1191,6 +1291,18 @@ fn apply_window_scale(app: &mut App, origin: Option<(i32, i32)>) {
 }
 
 fn tick(app: &mut App) {
+    if tick_locate_focus(app, Instant::now()) && app.visible && !app.hwnd.is_null() {
+        unsafe {
+            invalidate_rect(app.hwnd, std::ptr::null(), 0);
+        }
+    }
+    dialogs_ui::tick(app);
+    if tick_context_menu(app) {
+        unsafe { invalidate_rect(app.hwnd, std::ptr::null(), 0) };
+    }
+    if tick_add_menu(app) {
+        unsafe { invalidate_rect(app.hwnd, std::ptr::null(), 0) };
+    }
     if updates_ui::tick(app) {
         unsafe {
             invalidate_rect(app.hwnd, std::ptr::null(), 0);
@@ -1209,7 +1321,7 @@ fn tick(app: &mut App) {
         && app.settings.is_none()
         && app.connection_check.is_some_and(|at| Instant::now() >= at)
     {
-        start_connection(app, app.connection_established);
+        start_connection(app, app.connection_probe_only);
     }
 
     // 自动刷新：整表每小时一次，当前账号每 5 分钟一次。
@@ -1299,7 +1411,9 @@ fn tick(app: &mut App) {
 
 fn dismiss_menus(app: &mut App) {
     app.context_row = None;
+    app.context_motion = None;
     app.add_menu = false;
+    app.add_menu_motion = None;
     app.hover_item = None;
 }
 
@@ -1307,12 +1421,32 @@ fn hover_item_at(app: &App, x: i32, y: i32) -> Option<HoverItem> {
     let layout = layout(app);
     let hit = |rect: &RECT| x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
 
+    if connection_button_enabled(app) && hit(&layout.connection) {
+        return Some(HoverItem::Connection);
+    }
+
     if app.context_menu_visible() {
         if hit(&layout.context_refresh) {
             return Some(HoverItem::ContextRefresh);
         }
         if hit(&layout.context_switch) {
+            if app
+                .context_row
+                .and_then(|i| app.rows.get(i))
+                .is_some_and(|row| row.is_active)
+            {
+                return None;
+            }
             return Some(HoverItem::ContextSwitch);
+        }
+        if hit(&layout.context_reset) {
+            if app
+                .context_row
+                .and_then(|index| app.rows.get(index))
+                .is_some_and(|row| row.reset_credits.unwrap_or(0) > 0)
+            {
+                return Some(HoverItem::ContextReset);
+            }
         }
         if hit(&layout.context_delete) {
             return Some(HoverItem::ContextDelete);
@@ -1325,13 +1459,16 @@ fn hover_item_at(app: &App, x: i32, y: i32) -> Option<HoverItem> {
         if hit(&layout.menu_login) {
             return Some(HoverItem::AddLogin);
         }
+        if hit(&layout.menu_private_login) {
+            return Some(HoverItem::AddPrivateLogin);
+        }
     }
     None
 }
 
 impl App {
     fn context_menu_visible(&self) -> bool {
-        self.context_row.is_some()
+        self.context_row.is_some() && !self.context_motion.is_some_and(ContextMenuMotion::closing)
     }
 }
 
@@ -1534,7 +1671,45 @@ fn refresh_active_row(app: &mut App) {
 
 fn max_scroll(app: &App) -> i32 {
     let visible = (app.full_height - FOOTER) - (TABLE_TOP + HEADER_ROW);
-    (app.rows.len() as i32 * DATA_ROW - visible).max(0)
+    (full_list_content_height(app) - visible).max(0)
+}
+
+fn full_row_height(row: &RowView) -> i32 {
+    let _ = row;
+    DATA_ROW
+}
+
+fn full_list_content_height(app: &App) -> i32 {
+    app.rows.iter().map(full_row_height).sum()
+}
+
+fn compact_card_height(row: &RowView) -> i32 {
+    let _ = row;
+    COMPACT_CARD
+}
+
+fn compact_header_height(_app: &App) -> i32 {
+    COMPACT_HEADER
+}
+
+// Keep the backing rows in addition order so async results and menu indices stay stable.
+fn account_display_order(app: &App) -> Vec<usize> {
+    let mut order: Vec<_> = (0..app.rows.len()).collect();
+    order.sort_by_key(|&index| {
+        app.rows[index]
+            .plan
+            .as_deref()
+            .is_some_and(|plan| plan_category(plan) == "free")
+    });
+    order
+}
+
+fn compact_list_content_height(app: &App) -> i32 {
+    app.rows
+        .iter()
+        .filter(|row| !row.is_active)
+        .map(compact_card_height)
+        .sum()
 }
 
 fn scroll_by(app: &mut App, delta: i32) {
@@ -1542,17 +1717,19 @@ fn scroll_by(app: &mut App, delta: i32) {
 }
 
 fn compact_height(app: &App) -> i32 {
-    let count = app.rows.iter().filter(|row| !row.is_active).count() as i32;
-    let list = if count == 0 { 52 } else { count * COMPACT_CARD };
-    (COMPACT_HEADER + list + COMPACT_FOOTER)
+    let list = if compact_list_content_height(app) == 0 {
+        52
+    } else {
+        compact_list_content_height(app)
+    };
+    (compact_header_height(app) + list + COMPACT_FOOTER)
         .min(COMPACT_MAX_HEIGHT)
         .min(app.compact_height_limit)
 }
 
 fn compact_max_scroll(app: &App) -> i32 {
-    let count = app.rows.iter().filter(|row| !row.is_active).count() as i32;
-    let visible = compact_height(app) - COMPACT_HEADER - COMPACT_FOOTER;
-    (count * COMPACT_CARD - visible).max(0)
+    let visible = compact_height(app) - compact_header_height(app) - COMPACT_FOOTER;
+    (compact_list_content_height(app) - visible).max(0)
 }
 
 fn ui_settings_path() -> Option<PathBuf> {
@@ -2029,6 +2206,14 @@ fn drain(app: &mut App) -> bool {
                 Ok(value) => {
                     row.error = None;
                     row.expired = false;
+                    if let Some(plan) = value.plan {
+                        if plan == "free" || row.plan.as_deref() != Some(plan.as_str()) {
+                            // The cached JWT expiry belongs to the old subscription snapshot.
+                            row.active_until = None;
+                        }
+                        row.plan = Some(plan);
+                    }
+                    row.quotas = value.windows;
                     row.five_hour = value.five_hour_remaining;
                     row.five_hour_reset = value.five_hour_resets_at;
                     row.weekly = value.weekly_remaining;
@@ -2041,6 +2226,7 @@ fn drain(app: &mut App) -> bool {
                     row.five_hour = None;
                     row.weekly = None;
                     row.reset_credits = None;
+                    row.quotas.clear();
                 }
             }
         }
@@ -2058,23 +2244,96 @@ fn drain(app: &mut App) -> bool {
                 app.notice_at = Instant::now();
             }
         }
+        if app.usage_refresh_after_current.remove(&id) {
+            refresh_id(app, &id);
+        }
+    }
+
+    while let Ok(notice) = app.reset_rx.try_recv() {
+        changed = true;
+        let matches_dialog = matches!(
+            app.confirm.as_ref(),
+            Some((Confirm::ResetCredit, id)) if id == &notice.id
+        );
+        if !matches_dialog {
+            continue;
+        }
+        app.confirm_running = false;
+        app.busy = None;
+        match notice.result {
+            Ok(usage::ResetCreditOutcome::Reset) => {
+                app.confirm_error = None;
+                app.reset_keys.remove(&notice.id);
+                app.notice = Some("重置卡已使用，正在刷新额度".into());
+                app.confirm_progress = Some("重置卡已使用，正在更新额度…".into());
+                close_confirmation(app);
+                refresh_after_current_usage(app, &notice.id);
+            }
+            Ok(usage::ResetCreditOutcome::AlreadyRedeemed) => {
+                app.confirm_error = None;
+                app.reset_keys.remove(&notice.id);
+                app.notice = Some("重置卡请求已完成，正在刷新额度".into());
+                app.confirm_progress = Some("重置卡请求已完成，正在更新额度…".into());
+                close_confirmation(app);
+                refresh_after_current_usage(app, &notice.id);
+            }
+            Ok(usage::ResetCreditOutcome::NothingToReset) => {
+                app.confirm_error = None;
+                app.reset_keys.remove(&notice.id);
+                app.notice = Some("当前额度无需重置，正在刷新额度".into());
+                app.confirm_progress = Some("当前额度无需重置，正在刷新额度…".into());
+                close_confirmation(app);
+                refresh_after_current_usage(app, &notice.id);
+            }
+            Ok(usage::ResetCreditOutcome::NoCredit) => {
+                app.reset_keys.remove(&notice.id);
+                app.confirm_error = Some("没有可用的重置卡".into());
+                if let Some(row) = app.rows.iter_mut().find(|row| row.id == notice.id) {
+                    row.reset_credits = Some(0);
+                }
+                refresh_after_current_usage(app, &notice.id);
+            }
+            Err(error) => {
+                app.confirm_error = Some(format!("使用重置卡失败：{error}"));
+            }
+        }
     }
 
     while let Ok(result) = app.switch_rx.try_recv() {
         changed = true;
         let connecting = app.connecting;
+        let quiet_check = connecting && app.connection_probe_only;
         let finished = result.as_ref().map_or(true, |notice| notice.finished);
         if connecting && finished {
             app.connecting = false;
             app.connection_established = result.is_ok();
-            // A failed setup gets one automatic attempt. Avoid restarting in a loop.
-            app.connection_check = result
-                .as_ref()
-                .ok()
-                .map(|_| Instant::now() + Duration::from_secs(30));
+            // Setup runs once. Later checks are strictly read-only, including
+            // after a failure, so a late-ready backend can repair the UI status.
+            app.connection_probe_only = true;
+            app.connection_check = Some(Instant::now() + Duration::from_secs(30));
+            if quiet_check
+                && result.is_ok()
+                && app
+                    .notice
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("连接失败："))
+            {
+                app.notice = None;
+            }
+        } else if !connecting && finished {
+            // Manual switching can establish a connection after startup failed.
+            // Probe it immediately without installing or restarting anything.
+            app.connection_probe_only = true;
+            app.connection_check = Some(Instant::now());
+        }
+        if !connecting && finished && app.confirm_running {
+            complete_switch_dialog(app, result.as_ref().err().map(String::as_str));
         }
         match result {
             Ok(notice) => {
+                if app.confirm_running && !notice.message.is_empty() {
+                    app.confirm_progress = Some(notice.message.clone());
+                }
                 app.busy = if notice.finished {
                     None
                 } else {
@@ -2096,20 +2355,24 @@ fn drain(app: &mut App) -> bool {
             }
             Err(error) => {
                 app.busy = None;
-                app.notice = Some(format!(
-                    "{}：{error}",
-                    if connecting {
-                        "连接失败"
-                    } else {
-                        "切换失败"
-                    }
-                ));
+                if !quiet_check {
+                    app.notice = Some(format!(
+                        "{}：{error}",
+                        if connecting {
+                            "连接失败"
+                        } else {
+                            "切换失败"
+                        }
+                    ));
+                }
             }
         }
     }
     while let Ok(result) = app.login_rx.try_recv() {
         changed = true;
-        app.login_pending = false;
+        if !dialogs_ui::close(app, dialogs_ui::Kind::Login) {
+            app.login_pending = false;
+        }
         match result {
             Ok(label) => {
                 app.notice = Some(format!("已登录并导入 {label}"));
@@ -2127,9 +2390,13 @@ fn reload(app: &mut App) {
     app.rows = rows;
     app.homes = homes;
     app.context_row = None;
+    app.context_motion = None;
+    app.add_menu = false;
+    app.add_menu_motion = None;
     app.scroll_drag = None;
     app.compact_hover = None;
     app.hover_row = None;
+    app.locate_focus = None;
     if notice.is_some() {
         app.notice = notice;
     }
@@ -2179,16 +2446,236 @@ fn right_clicked(app: &mut App, x: i32, y: i32) {
 
     let index = account_at(app, x, y);
     if let Some(index) = index {
-        app.context_row = Some(index);
-        app.context_at = (x, y);
-        app.add_menu = false;
+        open_context_menu(app, index, (x, y));
+        close_add_menu(app);
         update_pointer_hover(app, x, y);
     } else {
+        close_context_menu(app);
+    }
+}
+
+fn context_menu_visual_state(app: &App) -> (f32, f32) {
+    app.context_motion.map_or_else(
+        || {
+            if app.context_row.is_some() {
+                (1.0, 0.0)
+            } else {
+                (0.0, 8.0)
+            }
+        },
+        |motion| motion.values(Instant::now()),
+    )
+}
+
+fn arm_context_menu_animation(app: &App) {
+    if !app.hwnd.is_null() {
+        unsafe {
+            SetTimer(app.hwnd, TIMER_ID, 16, None);
+            invalidate_rect(app.hwnd, std::ptr::null(), 0);
+        }
+    }
+}
+
+fn open_context_menu(app: &mut App, row: usize, at: (i32, i32)) {
+    let was_open_and_opening =
+        app.context_row.is_some() && !app.context_motion.is_some_and(ContextMenuMotion::closing);
+    let (opacity, offset) = context_menu_visual_state(app);
+    app.context_row = Some(row);
+    app.context_at = at;
+    if was_open_and_opening {
+        return;
+    }
+    if opacity >= 1.0 && offset.abs() < 0.5 {
+        app.context_motion = None;
+        return;
+    }
+    app.context_motion = Some(ContextMenuMotion {
+        start: Instant::now(),
+        from_opacity: opacity,
+        to_opacity: 1.0,
+        from_offset: offset,
+        to_offset: 0.0,
+    });
+    arm_context_menu_animation(app);
+}
+
+fn close_context_menu(app: &mut App) {
+    if app.context_row.is_none() || app.context_motion.is_some_and(ContextMenuMotion::closing) {
+        return;
+    }
+    let (opacity, offset) = context_menu_visual_state(app);
+    if opacity <= 0.0 {
         app.context_row = None;
+        app.context_motion = None;
+        return;
+    }
+    app.context_motion = Some(ContextMenuMotion {
+        start: Instant::now(),
+        from_opacity: opacity,
+        to_opacity: 0.0,
+        from_offset: offset,
+        to_offset: 8.0,
+    });
+    arm_context_menu_animation(app);
+}
+
+fn tick_context_menu(app: &mut App) -> bool {
+    let Some(motion) = app.context_motion else {
+        return false;
+    };
+    if motion.start.elapsed() >= Duration::from_millis(CONTEXT_MENU_ANIM_MS) {
+        if motion.closing() {
+            app.context_row = None;
+            app.hover_item = None;
+        }
+        app.context_motion = None;
+        if !app.dialog_motion.animating() && app.anim.is_none() && !app.hwnd.is_null() {
+            unsafe { SetTimer(app.hwnd, TIMER_ID, TIMER_INTERVAL, None) };
+        }
+    }
+    true
+}
+
+fn add_menu_visual_state(app: &App) -> (f32, f32) {
+    app.add_menu_motion.map_or_else(
+        || if app.add_menu { (1.0, 0.0) } else { (0.0, 8.0) },
+        |motion| motion.values(Instant::now()),
+    )
+}
+
+fn open_add_menu(app: &mut App) {
+    let (opacity, offset) = add_menu_visual_state(app);
+    app.add_menu = true;
+    app.add_menu_motion = Some(ContextMenuMotion {
+        start: Instant::now(),
+        from_opacity: opacity,
+        to_opacity: 1.0,
+        from_offset: offset,
+        to_offset: 0.0,
+    });
+    arm_context_menu_animation(app);
+}
+
+fn close_add_menu(app: &mut App) {
+    if !app.add_menu || app.add_menu_motion.is_some_and(ContextMenuMotion::closing) {
+        return;
+    }
+    let (opacity, offset) = add_menu_visual_state(app);
+    app.add_menu_motion = Some(ContextMenuMotion {
+        start: Instant::now(),
+        from_opacity: opacity,
+        to_opacity: 0.0,
+        from_offset: offset,
+        to_offset: 8.0,
+    });
+    arm_context_menu_animation(app);
+}
+
+fn tick_add_menu(app: &mut App) -> bool {
+    let Some(motion) = app.add_menu_motion else {
+        return false;
+    };
+    if motion.start.elapsed() >= Duration::from_millis(CONTEXT_MENU_ANIM_MS) {
+        if motion.closing() {
+            app.add_menu = false;
+        }
+        app.add_menu_motion = None;
+        if !app.dialog_motion.animating()
+            && app.anim.is_none()
+            && app.context_motion.is_none()
+            && !app.hwnd.is_null()
+        {
+            unsafe { SetTimer(app.hwnd, TIMER_ID, TIMER_INTERVAL, None) };
+        }
+    }
+    true
+}
+
+fn open_confirmation(app: &mut App, kind: Confirm, id: String) {
+    app.confirm = Some((kind, id));
+    app.confirm_error = None;
+    app.confirm_progress = None;
+    app.confirm_running = false;
+    dialogs_ui::open(app, dialogs_ui::Kind::Confirm);
+}
+
+fn begin_reset_dialog(app: &mut App) -> bool {
+    if app.confirm_running
+        || app.busy.is_some()
+        || app.dialog_motion.animating()
+        || !matches!(app.confirm, Some((Confirm::ResetCredit, _)))
+    {
+        return false;
+    }
+    app.confirm_running = true;
+    app.confirm_error = None;
+    app.confirm_progress = Some("正在使用重置卡，请稍候…".into());
+    app.busy = Some("使用重置卡".into());
+    true
+}
+
+fn refresh_id(app: &mut App, id: &str) {
+    if let Some(index) = app.rows.iter().position(|row| row.id == id) {
+        queue_usage(app, index);
+    }
+}
+
+fn refresh_after_current_usage(app: &mut App, id: &str) {
+    if app.usage_pending.contains(id) {
+        app.usage_refresh_after_current.insert(id.to_owned());
+    } else {
+        refresh_id(app, id);
+    }
+}
+
+fn reset_key_for(app: &mut App, id: &str) -> String {
+    app.reset_keys
+        .entry(id.to_owned())
+        .or_insert_with(usage::new_reset_idempotency_key)
+        .clone()
+}
+
+fn close_confirmation(app: &mut App) {
+    if app.confirm_running {
+        return;
+    }
+    if !dialogs_ui::close(app, dialogs_ui::Kind::Confirm) {
+        app.confirm = None;
+        app.confirm_error = None;
+        app.confirm_progress = None;
+    }
+}
+
+fn begin_switch_dialog(app: &mut App) -> bool {
+    if app.confirm_running
+        || app.busy.is_some()
+        || app.dialog_motion.animating()
+        || !matches!(app.confirm, Some((Confirm::Switch, _)))
+    {
+        return false;
+    }
+    app.confirm_running = true;
+    app.confirm_error = None;
+    app.confirm_progress = Some("正在连接无感后台并核验账号，请稍候…".into());
+    app.busy = Some("切换中".into());
+    true
+}
+
+fn complete_switch_dialog(app: &mut App, error: Option<&str>) {
+    app.confirm_running = false;
+    app.busy = None;
+    if let Some(error) = error {
+        app.confirm_error = Some(format!("切换失败：{error}"));
+    } else {
+        app.confirm_progress = Some("切换成功，下一轮使用所选账号。".into());
+        close_confirmation(app);
     }
 }
 
 fn clicked(app: &mut App, x: i32, y: i32) {
+    if app.dialog_motion.animating() {
+        return;
+    }
     if app.updates.blocked() {
         updates_ui::clicked(app, x, y);
         return;
@@ -2231,13 +2718,18 @@ fn clicked(app: &mut App, x: i32, y: i32) {
     }
 
     if app.confirm.is_some() {
+        if app.confirm_running {
+            return;
+        }
         if inside(&layout.dialog_cancel) {
-            app.confirm = None;
+            close_confirmation(app);
         } else if inside(&layout.dialog_ok) {
-            if let Some((kind, id)) = app.confirm.take() {
+            if let Some((kind, id)) = app.confirm.clone() {
                 match kind {
                     Confirm::Switch => {
-                        app.busy = Some("切换中".to_string());
+                        if !begin_switch_dialog(app) {
+                            return;
+                        }
                         app.notice = Some("正在连接无感后台，窗口保持打开…".to_string());
                         let sender = app.switch_tx.clone();
                         std::thread::spawn(move || {
@@ -2260,10 +2752,7 @@ fn clicked(app: &mut App, x: i32, y: i32) {
                                         finished: false,
                                     }));
                                     if !crate::bridge::wait_for_switch(&store, &id)? {
-                                        return Ok(SwitchNotice {
-                                            message: "已取消等待中的换号，账号未改动".into(),
-                                            finished: true,
-                                        });
+                                        anyhow::bail!("已取消等待中的换号，账号未改动");
                                     }
                                 }
                                 Ok(SwitchNotice {
@@ -2276,6 +2765,7 @@ fn clicked(app: &mut App, x: i32, y: i32) {
                         });
                     }
                     Confirm::Delete => {
+                        close_confirmation(app);
                         match Store::discover().and_then(|store| store.remove_account(&id)) {
                             Ok(()) => {
                                 app.notice = Some("已删除该账号".to_string());
@@ -2283,6 +2773,29 @@ fn clicked(app: &mut App, x: i32, y: i32) {
                             }
                             Err(error) => app.notice = Some(format!("删除失败：{error:#}")),
                         }
+                    }
+                    Confirm::DeleteBlocked => close_confirmation(app),
+                    Confirm::ResetCredit => {
+                        if !begin_reset_dialog(app) {
+                            return;
+                        }
+                        let Some(home) = app.homes.get(&id).cloned() else {
+                            app.confirm_running = false;
+                            app.busy = None;
+                            app.confirm_error = Some("找不到该账号的隔离配置目录".into());
+                            return;
+                        };
+                        let idempotency_key = reset_key_for(app, &id);
+                        let sender = app.reset_tx.clone();
+                        std::thread::spawn(move || {
+                            let result = (|| -> anyhow::Result<usage::ResetCreditOutcome> {
+                                let codex = crate::codex::locate()
+                                    .ok_or_else(|| anyhow::anyhow!("找不到 Codex CLI"))?;
+                                usage::consume_reset_credit(&codex, &home, &idempotency_key)
+                            })()
+                            .map_err(|error| format!("{error:#}"));
+                            let _ = sender.send(ResetNotice { id, result });
+                        });
                     }
                 }
             }
@@ -2292,25 +2805,41 @@ fn clicked(app: &mut App, x: i32, y: i32) {
     }
 
     if app.context_row.is_some() {
+        if app.context_motion.is_some_and(ContextMenuMotion::closing) {
+            return;
+        }
         if inside(&layout.context_refresh) {
-            if let Some(index) = app.context_row.take() {
+            if let Some(index) = app.context_row {
+                close_context_menu(app);
                 refresh_one(app, index);
             }
         } else if inside(&layout.context_switch) {
-            if let Some(index) = app.context_row.take() {
+            if let Some(index) = app.context_row {
+                if app.rows[index].is_active {
+                    return;
+                }
+                close_context_menu(app);
                 let id = app.rows[index].id.clone();
                 if app.rows[index].is_active {
                     app.notice = Some("已经是当前账号".to_string());
                 } else {
-                    app.confirm = Some((Confirm::Switch, id));
+                    open_confirmation(app, Confirm::Switch, id);
+                }
+            }
+        } else if inside(&layout.context_reset) {
+            if let Some(index) = app.context_row {
+                if app.rows[index].reset_credits.unwrap_or(0) > 0 {
+                    close_context_menu(app);
+                    open_confirmation(app, Confirm::ResetCredit, app.rows[index].id.clone());
                 }
             }
         } else if inside(&layout.context_delete) {
-            if let Some(index) = app.context_row.take() {
+            if let Some(index) = app.context_row {
+                close_context_menu(app);
                 if app.rows[index].is_active {
-                    app.notice = Some("当前账号不能删除，请先切换到其它账号".into());
+                    open_confirmation(app, Confirm::DeleteBlocked, app.rows[index].id.clone());
                 } else {
-                    app.confirm = Some((Confirm::Delete, app.rows[index].id.clone()));
+                    open_confirmation(app, Confirm::Delete, app.rows[index].id.clone());
                 }
             }
         } else if layout
@@ -2318,15 +2847,18 @@ fn clicked(app: &mut App, x: i32, y: i32) {
             .map(|menu| !inside(&menu))
             .unwrap_or(true)
         {
-            app.context_row = None;
+            close_context_menu(app);
         }
         unsafe { invalidate_rect(app.hwnd, std::ptr::null(), 0) };
         return;
     }
 
     if app.add_menu {
+        if app.add_menu_motion.is_some_and(ContextMenuMotion::closing) {
+            return;
+        }
         if inside(&layout.menu_register) {
-            app.add_menu = false;
+            close_add_menu(app);
             match Store::discover().and_then(|store| store.register_current()) {
                 Ok(account) => {
                     app.notice = Some(format!("已登记 {}", account.label()));
@@ -2335,10 +2867,13 @@ fn clicked(app: &mut App, x: i32, y: i32) {
                 Err(error) => app.notice = Some(error_notice("登记失败", &error)),
             }
         } else if inside(&layout.menu_login) {
-            app.add_menu = false;
-            start_login(app);
+            close_add_menu(app);
+            start_login(app, crate::login::BrowserMode::Default);
+        } else if inside(&layout.menu_private_login) {
+            close_add_menu(app);
+            start_login(app, crate::login::BrowserMode::Private);
         } else if !inside(&layout.add) {
-            app.add_menu = false;
+            close_add_menu(app);
         }
         unsafe { invalidate_rect(app.hwnd, std::ptr::null(), 0) };
         return;
@@ -2359,7 +2894,15 @@ fn clicked(app: &mut App, x: i32, y: i32) {
         return;
     }
 
+    if inside(&layout.connection) {
+        request_reconnection(app);
+        return;
+    }
+
     if inside(&layout.refresh_all) {
+        if !app.refresh_pending.is_empty() {
+            return;
+        }
         if app.rows.is_empty() {
             app.notice = Some("还没有账号".to_string());
         } else {
@@ -2392,23 +2935,10 @@ fn clicked(app: &mut App, x: i32, y: i32) {
         if app.busy.is_some() {
             return;
         }
-        app.add_menu = true;
+        open_add_menu(app);
         app.context_row = None;
         unsafe { invalidate_rect(app.hwnd, std::ptr::null(), 0) };
         return;
-    }
-
-    if y < layout.header.bottom || y >= app.full_height - FOOTER {
-        return;
-    }
-    for (index, area) in layout.switch.iter().enumerate() {
-        if inside(area) {
-            if app.busy.is_none() && !app.rows[index].is_active {
-                app.confirm = Some((Confirm::Switch, app.rows[index].id.clone()));
-                unsafe { invalidate_rect(app.hwnd, std::ptr::null(), 0) };
-            }
-            return;
-        }
     }
 }
 
@@ -2424,7 +2954,11 @@ fn double_clicked(app: &mut App, x: i32, y: i32) {
         return;
     }
     let index = if app.compact_mode {
-        if point_in(&box_rect(14, 62, COMPACT_WIDTH - 28, 144), x, y) {
+        if point_in(
+            &box_rect(14, 62, COMPACT_WIDTH - 28, compact_header_height(app) - 72),
+            x,
+            y,
+        ) {
             app.rows.iter().position(|r| r.is_active)
         } else {
             compact_row_at(app, x, y)
@@ -2472,38 +3006,31 @@ fn layout(app: &App) -> Layout {
     let settings = box_rect(WIDTH - 168, 10, 44, 36);
     let min = box_rect(WIDTH - 112, 10, 44, 36);
     let close = box_rect(WIDTH - 56, 10, 44, 36);
+    let connection = box_rect(WIDTH / 2 - 90, 14, 180, 28);
     let header = box_rect(28, TABLE_TOP, WIDTH - 56, HEADER_ROW);
 
-    let mut rows = Vec::new();
-    let mut switch = Vec::new();
+    let mut rows = vec![box_rect(0, 0, 0, 0); app.rows.len()];
     let mut top = header.bottom - app.scroll;
-    for _ in &app.rows {
-        let rect = box_rect(header.left, top, header.right - header.left, DATA_ROW);
-        let cells = columns(&rect);
-        let center = (rect.top + rect.bottom) / 2;
-        switch.push(centered(
-            (cells[5].left + cells[5].right) / 2,
-            center,
-            72,
-            36,
-        ));
-        rows.push(rect);
-        top += DATA_ROW;
+    for index in account_display_order(app) {
+        let height = full_row_height(&app.rows[index]);
+        let rect = box_rect(header.left, top, header.right - header.left, height);
+        rows[index] = rect;
+        top += height;
     }
 
     let menu = if app.add_menu && app.compact_mode {
         Some(box_rect(
             14,
-            compact_height(app) - COMPACT_FOOTER - 104,
+            compact_height(app) - COMPACT_FOOTER - 148,
             COMPACT_WIDTH - 28,
-            98,
+            142,
         ))
     } else if app.add_menu {
         Some(RECT {
             left: add.right - 240,
             top: add.bottom + 6,
             right: add.right,
-            bottom: add.bottom + 98,
+            bottom: add.bottom + 142,
         })
     } else {
         None
@@ -2526,19 +3053,25 @@ fn layout(app: &App) -> Layout {
         right: menu_rect.right,
         bottom: menu_rect.top + 90,
     };
+    let menu_private_login = RECT {
+        left: menu_rect.left,
+        top: menu_rect.top + 90,
+        right: menu_rect.right,
+        bottom: menu_rect.top + 134,
+    };
 
-    let last_column = columns(&header)[5];
+    let last_column = columns(&header)[3];
     let locate = box_rect(
         last_column.left + 5,
-        header.top + 6,
+        (header.top + header.bottom - 28) / 2,
         last_column.right - last_column.left - 10,
-        32,
+        28,
     );
 
     let context_menu = if app.context_row.is_some() {
         let (click_x, click_y) = app.context_at;
-        let width = 150;
-        let height = 136;
+        let width = 190;
+        let height = 180;
         let mut left = click_x;
         let mut top = click_y;
         if left + width > card.right - 10 {
@@ -2577,9 +3110,16 @@ fn layout(app: &App) -> Layout {
         bottom: context_rect.top + 90,
     };
 
+    let context_reset = RECT {
+        left: context_rect.left,
+        top: context_rect.top + 90,
+        right: context_rect.right,
+        bottom: context_rect.top + 134,
+    };
+
     let context_delete = box_rect(
         context_rect.left,
-        context_rect.top + 90,
+        context_rect.top + 134,
         context_rect.right - context_rect.left,
         44,
     );
@@ -2594,6 +3134,17 @@ fn layout(app: &App) -> Layout {
     } else {
         app.full_height
     };
+    let dialog_height = if app.confirm.is_some() {
+        if app.compact_mode {
+            220
+        } else {
+            160
+        }
+    } else if app.compact_mode {
+        270
+    } else {
+        240
+    };
     let dialog = centered(
         overlay_width / 2,
         overlay_height / 2,
@@ -2602,13 +3153,19 @@ fn layout(app: &App) -> Layout {
         } else {
             580
         },
-        if app.compact_mode { 270 } else { 240 },
+        dialog_height,
     );
-    let dialog_center_x = (dialog.left + dialog.right) / 2;
-    let dialog_cancel = centered(dialog_center_x - 70, dialog.bottom - 44, 120, 38);
-    let dialog_ok = centered(dialog_center_x + 70, dialog.bottom - 44, 120, 38);
+    let dialog_warning = box_rect(
+        dialog.left + 28,
+        dialog.top + if app.compact_mode { 88 } else { 72 },
+        dialog.right - dialog.left - 56,
+        if app.compact_mode { 40 } else { 20 },
+    );
+    let dialog_ok = box_rect(dialog.right - 28 - 120, dialog.bottom - 56, 120, 38);
+    let dialog_cancel = box_rect(dialog_ok.left - 20 - 120, dialog_ok.top, 120, 38);
 
     Layout {
+        connection,
         refresh_all,
         shrink,
         privacy,
@@ -2619,22 +3176,27 @@ fn layout(app: &App) -> Layout {
         close,
         header,
         rows,
-        switch,
         locate,
         context_menu,
         context_refresh,
         context_switch,
+        context_reset,
         context_delete,
         menu,
         menu_register,
         menu_login,
+        menu_private_login,
         dialog,
+        dialog_warning,
         dialog_cancel,
         dialog_ok,
     }
 }
 
 fn clickable(app: &App, x: i32, y: i32) -> bool {
+    if app.dialog_motion.animating() || app.confirm_running {
+        return false;
+    }
     let l = layout(app);
     let hit = |r: &RECT| point_in(r, x, y);
     if app.updates.blocked() {
@@ -2647,33 +3209,39 @@ fn clickable(app: &App, x: i32, y: i32) -> bool {
         return hit(&l.dialog_cancel) || hit(&l.dialog_ok);
     }
     if app.add_menu {
-        return hit(&l.menu_register) || hit(&l.menu_login);
+        if app.add_menu_motion.is_some_and(ContextMenuMotion::closing) {
+            return false;
+        }
+        return hit(&l.menu_register) || hit(&l.menu_login) || hit(&l.menu_private_login);
     }
     if app.context_row.is_some() {
-        return hit(&l.context_refresh) || hit(&l.context_switch) || hit(&l.context_delete);
+        let reset_enabled = app
+            .context_row
+            .and_then(|index| app.rows.get(index))
+            .is_some_and(|row| row.reset_credits.unwrap_or(0) > 0);
+        let switch_enabled = app
+            .context_row
+            .and_then(|i| app.rows.get(i))
+            .is_some_and(|row| !row.is_active);
+        return hit(&l.context_refresh)
+            || (hit(&l.context_switch) && switch_enabled)
+            || (hit(&l.context_reset) && reset_enabled)
+            || hit(&l.context_delete);
     }
     if app.compact_mode {
         return compact_hit_at(app, x, y).is_some_and(|hit| !matches!(hit, CompactHit::Card(_)));
     }
+    if hit(&l.connection) {
+        return connection_button_enabled(app);
+    }
+    if hit(&l.refresh_all) {
+        return app.refresh_pending.is_empty();
+    }
     [
-        l.add,
-        l.shrink,
-        l.refresh_all,
-        l.privacy,
-        l.settings,
-        l.pin,
-        l.min,
-        l.close,
-        l.locate,
+        l.add, l.shrink, l.privacy, l.settings, l.pin, l.min, l.close, l.locate,
     ]
     .iter()
     .any(hit)
-        || (y >= l.header.bottom
-            && y < app.full_height - FOOTER
-            && l.switch
-                .iter()
-                .enumerate()
-                .any(|(i, r)| hit(r) && !app.rows[i].is_active))
 }
 
 fn point_in(rect: &RECT, x: i32, y: i32) -> bool {
@@ -2698,15 +3266,26 @@ fn box_rect(left: i32, top: i32, width: i32, height: i32) -> RECT {
     }
 }
 
+fn offset_rect(mut rect: RECT, y: i32) -> RECT {
+    rect.top += y;
+    rect.bottom += y;
+    rect
+}
+
+fn row_status_area(row: &RECT) -> RECT {
+    let controls = columns(row)[3];
+    centered(
+        (controls.left + controls.right) / 2,
+        (row.top + row.bottom) / 2,
+        112,
+        28,
+    )
+}
+
 fn columns(area: &RECT) -> Vec<RECT> {
-    let widths = [
-        (area.right - area.left - 744).max(180),
-        180,
-        180,
-        92,
-        130,
-        162,
-    ];
+    let width = area.right - area.left;
+    let account = (width - 744).max(180);
+    let widths = [account, width - account - 222, 92, 130];
     let mut x = area.left;
     widths
         .into_iter()
@@ -2771,9 +3350,22 @@ fn paint(app: &App, hdc: Canvas<'_>, width: i32, height: i32) {
     } else {
         paint_full(app, hdc, width, height);
     }
-    paint_overlays(app, hdc, width, height);
-    settings_ui::paint(app, hdc);
-    updates_ui::paint(app, hdc);
+    let kind = if app.confirm.is_some() {
+        dialogs_ui::Kind::Confirm
+    } else {
+        dialogs_ui::Kind::Login
+    };
+    hdc.with_opacity(app.dialog_motion.opacity(kind), |canvas| {
+        paint_overlays(app, canvas, width, height)
+    });
+    hdc.with_opacity(
+        app.dialog_motion.opacity(dialogs_ui::Kind::Settings),
+        |canvas| settings_ui::paint(app, canvas),
+    );
+    hdc.with_opacity(
+        app.dialog_motion.opacity(dialogs_ui::Kind::Update),
+        |canvas| updates_ui::paint(app, canvas),
+    );
 }
 
 struct CompactLayout {
@@ -2788,19 +3380,17 @@ struct CompactLayout {
 
 fn compact_layout(app: &App) -> CompactLayout {
     let bottom = compact_height(app) - COMPACT_FOOTER;
-    let mut y = COMPACT_HEADER - app.compact_scroll;
-    let cards = app
-        .rows
-        .iter()
-        .map(|row| {
-            if row.is_active {
-                return box_rect(0, 0, 0, 0);
-            }
-            let rect = box_rect(14, y, COMPACT_WIDTH - 28, COMPACT_CARD);
-            y += COMPACT_CARD;
-            rect
-        })
-        .collect();
+    let mut y = compact_header_height(app) - app.compact_scroll;
+    let mut cards = vec![box_rect(0, 0, 0, 0); app.rows.len()];
+    for index in account_display_order(app) {
+        let row = &app.rows[index];
+        if row.is_active {
+            continue;
+        }
+        let height = compact_card_height(row);
+        cards[index] = box_rect(14, y, COMPACT_WIDTH - 28, height);
+        y += height;
+    }
     CompactLayout {
         pin: box_rect(COMPACT_WIDTH - 78, 20, 28, 28),
         close: box_rect(COMPACT_WIDTH - 42, 20, 28, 28),
@@ -2834,7 +3424,7 @@ fn paint_compact(app: &App, hdc: Canvas<'_>, width: i32, height: i32) {
 }
 
 fn compact_row_at(app: &App, x: i32, y: i32) -> Option<usize> {
-    if y < COMPACT_HEADER || y >= compact_height(app) - COMPACT_FOOTER {
+    if y < compact_header_height(app) || y >= compact_height(app) - COMPACT_FOOTER {
         return None;
     }
     let layout = compact_layout(app);
@@ -2852,6 +3442,9 @@ fn compact_clicked(app: &mut App, x: i32, y: i32) {
     let inside = |rect: &RECT| x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
 
     if inside(&layout.refresh_all) {
+        if !app.refresh_pending.is_empty() {
+            return;
+        }
         if app.rows.is_empty() {
             app.notice = Some("还没有账号".to_string());
         } else {
@@ -2877,7 +3470,7 @@ fn compact_clicked(app: &mut App, x: i32, y: i32) {
         if app.busy.is_some() {
             return;
         }
-        app.add_menu = true;
+        open_add_menu(app);
         unsafe {
             invalidate_rect(app.hwnd, std::ptr::null(), 0);
         }
@@ -2894,55 +3487,100 @@ fn paint_overlays(app: &App, hdc: Canvas<'_>, width: i32, height: i32) {
     let Some(fonts) = &app.fonts else { return };
     unsafe {
         if let Some(menu) = layout.context_menu {
-            hdc.shadow(&menu, 10.0);
-            round(hdc, &menu, 10, CARD);
-            round_border(hdc, &menu, 10, LINE);
-            menu_item(
-                hdc,
-                fonts,
-                &layout.context_refresh,
-                "刷新",
-                TEXT,
-                app.hover_item == Some(HoverItem::ContextRefresh),
-            );
-            menu_item(
-                hdc,
-                fonts,
-                &layout.context_switch,
-                "切换",
-                TEXT,
-                app.hover_item == Some(HoverItem::ContextSwitch),
-            );
-            menu_item(
-                hdc,
-                fonts,
-                &layout.context_delete,
-                "删除",
-                rgb(190, 63, 54),
-                app.hover_item == Some(HoverItem::ContextDelete),
-            );
+            let reset_enabled = app
+                .context_row
+                .and_then(|index| app.rows.get(index))
+                .is_some_and(|row| row.reset_credits.unwrap_or(0) > 0);
+            let (opacity, offset) = context_menu_visual_state(app);
+            let offset = offset.round() as i32;
+            let menu = offset_rect(menu, offset);
+            let context_refresh = offset_rect(layout.context_refresh, offset);
+            let context_switch = offset_rect(layout.context_switch, offset);
+            let context_reset = offset_rect(layout.context_reset, offset);
+            let context_delete = offset_rect(layout.context_delete, offset);
+            hdc.with_opacity(opacity, |canvas| {
+                canvas.shadow(&menu, 10.0);
+                round(canvas, &menu, 10, CARD);
+                round_border(canvas, &menu, 10, LINE);
+                menu_item(
+                    canvas,
+                    fonts,
+                    &context_refresh,
+                    "刷新",
+                    TEXT,
+                    app.hover_item == Some(HoverItem::ContextRefresh),
+                );
+                menu_item(
+                    canvas,
+                    fonts,
+                    &context_switch,
+                    "换号",
+                    if app
+                        .context_row
+                        .and_then(|i| app.rows.get(i))
+                        .is_some_and(|row| row.is_active)
+                    {
+                        STATUS_GRAY
+                    } else {
+                        TEXT
+                    },
+                    app.hover_item == Some(HoverItem::ContextSwitch),
+                );
+                menu_item(
+                    canvas,
+                    fonts,
+                    &context_reset,
+                    "使用重置卡",
+                    if reset_enabled { TEXT } else { STATUS_GRAY },
+                    reset_enabled && app.hover_item == Some(HoverItem::ContextReset),
+                );
+                menu_item(
+                    canvas,
+                    fonts,
+                    &context_delete,
+                    "删除",
+                    rgb(190, 63, 54),
+                    app.hover_item == Some(HoverItem::ContextDelete),
+                );
+            });
         }
 
         if let Some(menu) = layout.menu {
-            hdc.shadow(&menu, 10.0);
-            round(hdc, &menu, 10, CARD);
-            round_border(hdc, &menu, 10, LINE);
-            menu_item(
-                hdc,
-                fonts,
-                &layout.menu_register,
-                "登记当前Codex账号",
-                TEXT,
-                app.hover_item == Some(HoverItem::AddRegister),
-            );
-            menu_item(
-                hdc,
-                fonts,
-                &layout.menu_login,
-                "浏览器登录新账号",
-                ACCENT,
-                app.hover_item == Some(HoverItem::AddLogin),
-            );
+            let (opacity, offset) = add_menu_visual_state(app);
+            let offset = offset.round() as i32;
+            let menu = offset_rect(menu, offset);
+            let register = offset_rect(layout.menu_register, offset);
+            let login = offset_rect(layout.menu_login, offset);
+            let private_login = offset_rect(layout.menu_private_login, offset);
+            hdc.with_opacity(opacity, |canvas| {
+                canvas.shadow(&menu, 10.0);
+                round(canvas, &menu, 10, CARD);
+                round_border(canvas, &menu, 10, LINE);
+                menu_item(
+                    canvas,
+                    fonts,
+                    &register,
+                    "登记当前Codex账号",
+                    TEXT,
+                    app.hover_item == Some(HoverItem::AddRegister),
+                );
+                menu_item(
+                    canvas,
+                    fonts,
+                    &login,
+                    "浏览器登录新账号",
+                    TEXT,
+                    app.hover_item == Some(HoverItem::AddLogin),
+                );
+                menu_item(
+                    canvas,
+                    fonts,
+                    &private_login,
+                    "无痕浏览器登录新账号",
+                    TEXT,
+                    app.hover_item == Some(HoverItem::AddPrivateLogin),
+                );
+            });
         }
 
         if app.login_pending {
@@ -3006,15 +3644,53 @@ fn paint_overlays(app: &App, hdc: Canvas<'_>, width: i32, height: i32) {
                     "会同时删除这个账号保存的凭证快照，无法撤销。",
                     "确认删除",
                 ),
+                Confirm::DeleteBlocked => (
+                    "当前账号不能删除".into(),
+                    "请先切换到其他账号，再删除此账号。",
+                    "知道了",
+                ),
+                Confirm::ResetCredit => (
+                    format!("为 {label} 使用一张重置卡？"),
+                    "将为此账号使用一张重置卡，并刷新可重置额度。",
+                    "确认使用",
+                ),
+            };
+            let switching = *kind == Confirm::Switch && app.confirm_running;
+            let resetting = *kind == Confirm::ResetCredit && app.confirm_running;
+            let succeeded = matches!(*kind, Confirm::Switch | Confirm::ResetCredit)
+                && app.confirm_error.is_none()
+                && app.confirm_progress.is_some()
+                && app.dialog_motion.closing(dialogs_ui::Kind::Confirm);
+            let hint_text = app.confirm_error.as_deref().unwrap_or_else(|| {
+                if switching || succeeded {
+                    app.confirm_progress
+                        .as_deref()
+                        .unwrap_or("正在切换并核验后台账号，请稍候…")
+                } else {
+                    hint_text
+                }
+            });
+            let ok_text = if switching {
+                "正在切换"
+            } else if resetting {
+                "正在使用"
+            } else if succeeded && *kind == Confirm::Switch {
+                "切换成功"
+            } else if succeeded && *kind == Confirm::ResetCredit {
+                "重置完成"
+            } else if app.confirm_error.is_some() && *kind == Confirm::Switch {
+                "重试切换"
+            } else {
+                ok_text
             };
             hdc.shadow(&layout.dialog, 14.0);
             round(hdc, &layout.dialog, 14, CARD);
             round_border(hdc, &layout.dialog, 14, LINE);
             let title = RECT {
                 left: layout.dialog.left + 28,
-                top: layout.dialog.top + 24,
+                top: layout.dialog.top + 16,
                 right: layout.dialog.right - 28,
-                bottom: layout.dialog.top + 58,
+                bottom: layout.dialog.top + 44,
             };
             text_in(
                 hdc,
@@ -3026,32 +3702,57 @@ fn paint_overlays(app: &App, hdc: Canvas<'_>, width: i32, height: i32) {
             );
             let hint = RECT {
                 left: layout.dialog.left + 28,
-                top: layout.dialog.top + 62,
+                top: layout.dialog.top + 48,
                 right: layout.dialog.right - 28,
-                bottom: layout.dialog.top + 142,
+                bottom: layout.dialog.top + if app.compact_mode { 88 } else { 72 },
             };
             text_in(
                 hdc,
                 fonts.small,
-                MUTED,
+                if app.confirm_error.is_some() {
+                    QUOTA_RED
+                } else {
+                    MUTED
+                },
                 &hint,
                 hint_text,
                 DT_LEFT | windows_sys::Win32::Graphics::Gdi::DT_WORDBREAK | DT_NOPREFIX,
             );
+            if *kind == Confirm::ResetCredit
+                && target.is_some_and(has_quota_above_20)
+                && app.confirm_error.is_none()
+            {
+                text_in(
+                    hdc,
+                    fonts.small,
+                    QUOTA_RED,
+                    &layout.dialog_warning,
+                    "您当前账号剩余额度超过20%，请确认是否重置当前账号额度。",
+                    DT_LEFT | windows_sys::Win32::Graphics::Gdi::DT_WORDBREAK | DT_NOPREFIX,
+                );
+            }
             round(hdc, &layout.dialog_cancel, 8, TRACK);
             text_in(
                 hdc,
                 fonts.body,
-                TEXT,
+                if switching || resetting { MUTED } else { TEXT },
                 &layout.dialog_cancel,
                 "取消",
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
-            hdc.gradient_round(&layout.dialog_ok, 8.0, rgb(57, 133, 108), rgb(40, 105, 84));
+            if switching || resetting {
+                round(hdc, &layout.dialog_ok, 8, TRACK);
+            } else {
+                hdc.gradient_round(&layout.dialog_ok, 8.0, ACCENT, ACCENT_DEEP);
+            }
             text_in(
                 hdc,
                 fonts.body,
-                rgb(255, 255, 255),
+                if switching || resetting {
+                    MUTED
+                } else {
+                    rgb(255, 255, 255)
+                },
                 &layout.dialog_ok,
                 ok_text,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -3060,33 +3761,39 @@ fn paint_overlays(app: &App, hdc: Canvas<'_>, width: i32, height: i32) {
     }
 }
 
-fn bar_color(percent: u8) -> u32 {
+fn quota_fill_color(percent: u8) -> u32 {
     match percent {
-        0..=4 => QUOTA_RED,
-        5..=19 => QUOTA_ORANGE,
-        _ => GREEN,
+        0..=9 => QUOTA_RED,
+        10..=29 => QUOTA_ORANGE,
+        _ => QUOTA_FILL,
     }
 }
 
 fn quota_color(row: &RowView, value: Option<u8>) -> u32 {
     if row.loading || row.error.is_some() {
-        MUTED
-    } else {
-        value.map(bar_color).unwrap_or(MUTED)
+        return MUTED;
+    }
+    match value {
+        Some(percent @ 0..=29) => quota_fill_color(percent),
+        _ => MUTED,
     }
 }
 
-fn start_login(app: &mut App) {
+fn start_login(app: &mut App, mode: crate::login::BrowserMode) {
     if app.login_pending {
         return;
     }
     app.login_pending = true;
+    dialogs_ui::open(app, dialogs_ui::Kind::Login);
     app.login_cancel.store(false, Ordering::Relaxed);
-    app.notice = Some("已打开浏览器登录页，请完成授权…".to_string());
+    app.notice = Some(match mode {
+        crate::login::BrowserMode::Default => "已打开浏览器登录页，请完成授权…".to_string(),
+        crate::login::BrowserMode::Private => "已打开无痕浏览器登录页，请完成授权…".to_string(),
+    });
     let cancel = Arc::clone(&app.login_cancel);
     let sender = app.login_tx.clone();
     std::thread::spawn(move || {
-        let result = crate::login::login_new_account(&cancel)
+        let result = crate::login::login_new_account(&cancel, mode)
             .map(|account| account.label())
             .map_err(|error| format!("{error:#}"));
         let _ = sender.send(result);
@@ -3112,33 +3819,70 @@ fn looks_like_auth_failure(text: &str) -> bool {
     .any(|needle| lowered.contains(&needle.to_lowercase()))
 }
 
+fn looks_like_unavailable_account(text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    [
+        "account banned",
+        "account suspended",
+        "account disabled",
+        "invalid account",
+        "account not found",
+        "banned",
+        "suspended",
+        "deactivated",
+        "账号被封禁",
+        "账号封禁",
+        "账号不可用",
+        "无效账号",
+    ]
+    .iter()
+    .any(|needle| lowered.contains(&needle.to_lowercase()))
+}
+
 fn status_of(row: &RowView) -> (&'static str, u32, u32) {
     if row.loading {
         return ("读取中", MUTED, TRACK);
     }
     if row.error.is_some() {
-        return if row.expired {
-            ("需重新登录", AMBER, rgb(250, 240, 221))
+        let error = row.error.as_deref().unwrap_or_default();
+        return if looks_like_unavailable_account(error) {
+            ("账号不可用", STATUS_GRAY, TRACK)
+        } else if row.expired || looks_like_auth_failure(error) {
+            ("需重新登录", STATUS_GRAY, TRACK)
         } else {
-            ("读取失败", AMBER, rgb(250, 240, 221))
+            ("读取失败", STATUS_GRAY, TRACK)
         };
     }
     if row.is_active {
-        return ("当前使用", ACCENT, SAGE);
+        return ("当前使用", STATUS_ORANGE, ACCENT_SOFT);
     }
-    if let Some(percent) = [row.five_hour, row.weekly].into_iter().flatten().min() {
-        if percent < 20 {
-            return ("额度较低", bar_color(percent), rgb(250, 240, 221));
-        }
-    }
-    ("可用", ACCENT, SAGE)
+    ("可用", STATUS_GREEN, ACCENT_SOFT)
 }
 
-fn format_day(epoch: i64) -> String {
-    match win::local_datetime(epoch) {
-        Some((_, month, day, _, _)) => format!("{month}月{day}日"),
-        None => "—".to_string(),
-    }
+fn visible_quota_windows(row: &RowView) -> Vec<&usage::QuotaWindow> {
+    let mut windows: Vec<_> = row
+        .quotas
+        .iter()
+        .filter(|window| {
+            window.remaining.is_some() && window.period_label.as_deref() != Some("Credits")
+        })
+        .collect();
+    windows.sort_by(|a, b| {
+        a.duration_minutes
+            .unwrap_or(i64::MAX)
+            .cmp(&b.duration_minutes.unwrap_or(i64::MAX))
+            .then_with(|| a.limit.cmp(&b.limit))
+    });
+    windows.truncate(2);
+    windows
+}
+
+fn has_quota_above_20(row: &RowView) -> bool {
+    row.quotas
+        .iter()
+        .filter_map(|window| window.remaining)
+        .chain([row.five_hour, row.weekly].into_iter().flatten())
+        .any(|remaining| remaining > 20)
 }
 
 fn now_epoch() -> i64 {
@@ -3174,29 +3918,65 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-fn plan_name(plan: &str) -> String {
-    match plan {
-        "pro" => "PRO".to_string(),
-        "plus" => "PLUS".to_string(),
-        "team" => "TEAM".to_string(),
-        "free" => "FREE".to_string(),
-        other => other.to_string(),
+fn plan_category(plan: &str) -> &'static str {
+    let plan = plan.trim().to_ascii_lowercase();
+    match plan.as_str() {
+        "free" | "free_workspace" => "free",
+        "go" => "go",
+        "plus" => "plus",
+        "pro" | "prolite" | "promax" => "pro",
+        "team" | "business" => "team",
+        "edu" | "education" => "edu",
+        _ => {
+            for (prefix, category) in [
+                ("free_", "free"),
+                ("go_", "go"),
+                ("plus_", "plus"),
+                ("pro_", "pro"),
+                ("team_", "team"),
+                ("business_", "team"),
+                ("self_serve_business_", "team"),
+                ("edu_", "edu"),
+                ("education_", "edu"),
+            ] {
+                if plan.starts_with(prefix) {
+                    return category;
+                }
+            }
+            "其他"
+        }
     }
 }
 
+fn plan_name(plan: &str) -> String {
+    match plan_category(plan) {
+        "free" => "Free",
+        "go" => "Go",
+        "plus" => "Plus",
+        "pro" => "Pro",
+        "team" => "Team",
+        "edu" => "Edu",
+        _ => "其他",
+    }
+    .into()
+}
+
 fn plan_colors(plan: &str) -> (u32, u32) {
-    match plan {
-        "pro" => (CARD, rgb(77, 85, 80)),
-        "plus" => (ACCENT, rgb(223, 239, 228)),
-        "team" | "business" => (ACCENT, rgb(232, 237, 226)),
-        _ => (MUTED, TRACK),
+    let white = rgb(255, 255, 255);
+    match plan_category(plan) {
+        "free" => (MUTED, rgb(226, 232, 240)),
+        "go" => (white, rgb(0, 179, 145)),
+        "plus" => (white, rgb(77, 133, 255)),
+        "pro" => (white, rgb(76, 175, 80)),
+        "team" => (white, rgb(213, 99, 0)),
+        "edu" => (white, rgb(41, 45, 49)),
+        _ => (white, rgb(113, 118, 128)),
     }
 }
 
 fn create_fonts(_hwnd: HWND) -> Fonts {
     Fonts {
         caption: Font::Caption,
-        compact_number: Font::CompactNumber,
         title: Font::Title,
         body: Font::Body,
         small: Font::Small,
@@ -3209,7 +3989,7 @@ fn create_fonts(_hwnd: HWND) -> Fonts {
 mod tests;
 
 unsafe fn dim_overlay(canvas: Canvas<'_>, width: i32, height: i32) {
-    canvas.fill(&box_rect(0, 0, width, height), rgb(25, 32, 27), 0.36);
+    canvas.fill(&box_rect(0, 0, width, height), rgb(15, 23, 42), 0.36);
 }
 
 fn menu_item(hdc: Canvas<'_>, fonts: &Fonts, rect: &RECT, label: &str, color: u32, hovered: bool) {
@@ -3356,7 +4136,7 @@ fn request_close(app: &mut App) {
 }
 
 fn hide_to_tray(app: &mut App) {
-    settings_ui::close(app);
+    settings_ui::close_immediately(app);
     dismiss_menus(app);
     app.tray_hidden = true;
     app.visible = false;
@@ -3428,10 +4208,36 @@ fn error_notice(context: &str, error: &anyhow::Error) -> String {
     format!("{context}：{error:#}")
 }
 
-fn start_connection(app: &mut App, quiet: bool) {
-    if app.busy.is_some() {
+fn connection_button_enabled(app: &App) -> bool {
+    !app.compact_mode
+        && !app.connecting
+        && app.busy.is_none()
+        && !app.login_pending
+        && app.confirm.is_none()
+        && app.settings.is_none()
+        && !app.updates.blocked()
+        && !app.add_menu
+        && app.context_row.is_none()
+        && app.anim.is_none()
+}
+
+fn request_reconnection(app: &mut App) {
+    if !connection_button_enabled(app) {
         return;
     }
+    // Queue one explicit setup attempt on the UI timer. Repeated clicks before
+    // that tick coalesce; automatic checks return to read-only after completion.
+    app.connection_probe_only = false;
+    app.connection_check = Some(Instant::now());
+    app.notice = Some("已请求重新检查无感连接…".into());
+    unsafe { invalidate_rect(app.hwnd, std::ptr::null(), 0) };
+}
+
+fn start_connection(app: &mut App, quiet: bool) {
+    if app.busy.is_some() || app.connecting {
+        return;
+    }
+    app.connection_probe_only = quiet;
     app.busy = Some("连接无感后台".into());
     app.connecting = true;
     app.connection_check = None;
@@ -3527,9 +4333,10 @@ fn load_rows() -> (Vec<RowView>, HashMap<String, PathBuf>, Option<String>) {
         }
     };
 
-    let rows = index
-        .accounts
-        .iter()
+    let mut accounts: Vec<_> = index.accounts.iter().collect();
+    accounts.sort_by_key(|account| account.added_at);
+    let rows = accounts
+        .into_iter()
         .map(|account| {
             let profile = store.profile_auth(&account.id);
             if let Some(home) = profile.parent() {
@@ -3543,6 +4350,7 @@ fn load_rows() -> (Vec<RowView>, HashMap<String, PathBuf>, Option<String>) {
                 label: account.label(),
                 plan: parsed.as_ref().and_then(|value| value.plan.clone()),
                 active_until: parsed.and_then(|value| value.active_until),
+                quotas: Vec::new(),
                 is_active: index.active.as_deref() == Some(account.id.as_str()),
                 five_hour: None,
                 five_hour_reset: None,

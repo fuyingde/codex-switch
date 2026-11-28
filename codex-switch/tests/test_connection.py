@@ -9,6 +9,7 @@ import tempfile
 import time
 
 from test_seamless import EXE, ROOT, FAKE, credential
+from fixture_process import stop_fixture
 
 DESKTOP = ROOT / "target/debug/examples/fake_desktop.exe"
 
@@ -46,8 +47,19 @@ def run():
             return json.loads(cli("seamless-status"))
 
         def cleanup():
+            # Do not rely on taskkill's process-tree enumeration in sandboxes.
+            for descriptor in (data / "bridge/sessions").glob("*.json"):
+                session = json.loads(descriptor.read_text())
+                try:
+                    with socket.create_connection(("127.0.0.1", session["port"]), timeout=3) as stream:
+                        stream.sendall((json.dumps({"capability": session["capability"], "method": "status"}) + "\n").encode())
+                        current = json.loads(stream.makefile().readline())
+                    stop_fixture(current["result"]["backendPid"], base, [FAKE])
+                except (OSError, ValueError):
+                    pass
+                stop_fixture(session["proxy_pid"], base)
             for entry in launches():
-                subprocess.run(["taskkill", "/PID", str(entry["pid"]), "/T", "/F"], capture_output=True)
+                stop_fixture(entry["pid"], base, [DESKTOP])
             for p in parents:
                 try: p.wait(timeout=5)
                 except subprocess.TimeoutExpired: p.kill(); p.wait()

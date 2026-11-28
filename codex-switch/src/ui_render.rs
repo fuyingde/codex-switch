@@ -14,6 +14,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub enum Font {
     Caption,
+    QuotaText,
     CompactNumber,
     Title,
     Body,
@@ -24,6 +25,7 @@ pub enum Font {
 impl Font {
     fn metrics(self) -> (f32, DWRITE_FONT_WEIGHT) {
         match self {
+            Self::QuotaText => (40.0 / 3.0, DWRITE_FONT_WEIGHT_NORMAL),
             Self::Caption => (12.0, DWRITE_FONT_WEIGHT_NORMAL),
             Self::CompactNumber => (19.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
             Self::Title => (19.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
@@ -195,6 +197,7 @@ impl Graphics {
             let mut formats = HashMap::new();
             for font in [
                 Font::Caption,
+                Font::QuotaText,
                 Font::CompactNumber,
                 Font::Title,
                 Font::Body,
@@ -504,6 +507,39 @@ mod tests {
 }
 
 impl Canvas<'_> {
+    /// Group opacity avoids dark edges where modal elements overlap.
+    pub fn with_opacity(self, opacity: f32, draw: impl FnOnce(Self)) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
+        if opacity >= 1.0 {
+            draw(self);
+            return;
+        }
+        unsafe {
+            self.surface.target.PushLayer(
+                &D2D1_LAYER_PARAMETERS {
+                    contentBounds: D2D_RECT_F {
+                        left: -f32::MAX,
+                        top: -f32::MAX,
+                        right: f32::MAX,
+                        bottom: f32::MAX,
+                    },
+                    maskTransform: windows::Foundation::Numerics::Matrix3x2 {
+                        M11: 1.0,
+                        M22: 1.0,
+                        ..Default::default()
+                    },
+                    opacity,
+                    ..Default::default()
+                },
+                None,
+            );
+            draw(self);
+            self.surface.target.PopLayer();
+        }
+    }
     pub fn fill(self, area: &windows_sys::Win32::Foundation::RECT, value: u32, opacity: f32) {
         unsafe {
             self.surface

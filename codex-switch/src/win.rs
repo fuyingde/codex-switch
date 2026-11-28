@@ -24,6 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[derive(Debug, Clone)]
 pub struct ProcessEntry {
     pub pid: u32,
+    pub parent_pid: u32,
     pub path: Option<PathBuf>,
 }
 
@@ -165,6 +166,7 @@ pub fn processes() -> Vec<ProcessEntry> {
             loop {
                 result.push(ProcessEntry {
                     pid: entry.th32ProcessID,
+                    parent_pid: entry.th32ParentProcessID,
                     path: image_path(entry.th32ProcessID),
                 });
                 if Process32NextW(snapshot, &mut entry) == 0 {

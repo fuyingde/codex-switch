@@ -5,6 +5,7 @@ fn fixture() -> App {
     let (tx, rx) = mpsc::channel();
     let (switch_tx, switch_rx) = mpsc::channel();
     let (login_tx, login_rx) = mpsc::channel();
+    let (reset_tx, reset_rx) = mpsc::channel();
     let (usage_tx, _) = mpsc::channel();
     // Keep channels correctly typed without starting the real usage worker.
     drop(tx);
@@ -30,6 +31,7 @@ fn fixture() -> App {
             .into(),
         ),
         active_until: Some("2026-11-13".into()),
+        quotas: Vec::new(),
         is_active: i == 0,
         five_hour: [Some(82), Some(96), Some(12), None][i],
         five_hour_reset: Some(now_epoch() + 3600),
@@ -64,13 +66,20 @@ fn fixture() -> App {
         dock_wait_for_pointer: false,
         anim: None,
         confirm: None,
+        confirm_running: false,
+        confirm_error: None,
+        confirm_progress: None,
+        dialog_motion: dialogs_ui::Motion::disabled(),
         busy: None,
         connecting: false,
         connection_established: true,
+        connection_probe_only: false,
         connection_check: None,
         add_menu: false,
+        add_menu_motion: None,
         context_row: None,
         context_at: (0, 0),
+        context_motion: None,
         hover_item: None,
         compact_hover: None,
         compact_left: 0,
@@ -81,6 +90,7 @@ fn fixture() -> App {
         compact_scroll: 0,
         compact_height_limit: COMPACT_MAX_HEIGHT,
         hover_row: None,
+        locate_focus: None,
         refresh_active_minutes: 5,
         refresh_all_minutes: 60,
         usage_concurrency: usage_workers::DEFAULT_CONCURRENCY,
@@ -89,6 +99,8 @@ fn fixture() -> App {
         settings: None,
         updates: updates_ui::State::default(),
         usage_pending: HashSet::new(),
+        reset_keys: HashMap::new(),
+        usage_refresh_after_current: HashSet::new(),
         refresh_pending: HashSet::new(),
         refresh_failed: false,
         last_all_refresh: Instant::now(),
@@ -100,6 +112,8 @@ fn fixture() -> App {
         scale: 1.0,
         tx: usage_tx,
         rx,
+        reset_tx,
+        reset_rx,
         switch_tx,
         switch_rx,
         login_pending: false,
@@ -140,7 +154,7 @@ fn scrolling_keeps_compact_summary_and_footer_out_of_row_hit_targets() {
         layout.cards[0].right == 0,
         "current account belongs in fixed summary"
     );
-    let last = layout.cards.last().unwrap();
+    let last = layout.cards.iter().max_by_key(|card| card.bottom).unwrap();
     assert_eq!(last.bottom, COMPACT_MAX_HEIGHT - COMPACT_FOOTER);
 }
 
@@ -152,9 +166,27 @@ fn full_table_actions_and_columns_stay_inside_the_visible_table() {
         columns(&layout.header).last().unwrap().right,
         layout.header.right
     );
-    for (i, row) in layout.rows.iter().enumerate() {
+    assert_eq!(columns(&layout.header).len(), 4);
+    assert_eq!(
+        (layout.locate.left + layout.locate.right) / 2,
+        (columns(&layout.header)[3].left + columns(&layout.header)[3].right) / 2
+    );
+    assert_eq!(
+        (layout.locate.top + layout.locate.bottom) / 2,
+        (layout.header.top + layout.header.bottom) / 2
+    );
+    for row in &layout.rows {
+        let status_cell = columns(row)[3];
+        let status = row_status_area(row);
+        assert!(point_in(
+            &status_cell,
+            (status.left + status.right) / 2,
+            (status.top + status.bottom) / 2
+        ));
+        assert_eq!((status.top + status.bottom) / 2, (row.top + row.bottom) / 2);
+    }
+    for row in &layout.rows {
         assert!(row.bottom < HEIGHT - FOOTER);
-        assert!(layout.switch[i].right <= row.right);
     }
     assert!(!point_in(
         &layout.add,
@@ -186,6 +218,13 @@ fn render_scaled(app: &App, name: &str, scale: f32) {
         "drawing must include colored elements"
     );
     save_preview(name, width, height, pixels);
+}
+
+fn finish_context_menu_motion(app: &mut App) {
+    if let Some(motion) = &mut app.context_motion {
+        motion.start = Instant::now() - Duration::from_millis(CONTEXT_MENU_ANIM_MS + 1);
+        tick_context_menu(app);
+    }
 }
 
 fn save_preview(name: &str, width: u32, height: u32, pixels: Vec<u8>) {
@@ -272,12 +311,7 @@ fn dpi_hit_targets_match_rendering_and_small_screens_keep_footer_visible() {
     for scale in [1.0, 1.25, 1.5, 2.0] {
         app.scale = scale;
         let layout = layout(&app);
-        for area in [
-            layout.add,
-            layout.privacy,
-            layout.settings,
-            layout.switch[1],
-        ] {
+        for area in [layout.add, layout.privacy, layout.settings, layout.locate] {
             let x = (area.left + area.right) / 2;
             let y = (area.top + area.bottom) / 2;
             assert!(point_in(
@@ -307,11 +341,45 @@ fn dpi_hit_targets_match_rendering_and_small_screens_keep_footer_visible() {
 fn offscreen_visual_states() {
     let mut app = fixture();
     render(&app, "full");
+    app.hover_item = Some(HoverItem::Connection);
+    render(&app, "full-connection-hover");
+    app.hover_item = None;
     app.compact_mode = true;
     render(&app, "compact");
     app.confirm = Some((Confirm::Switch, app.rows[1].id.clone()));
     render(&app, "compact-confirm");
+    for compact in [false, true] {
+        app.compact_mode = compact;
+        for (kind, name) in [
+            (Confirm::Switch, "switch"),
+            (Confirm::Delete, "delete"),
+            (Confirm::ResetCredit, "reset"),
+        ] {
+            app.confirm = Some((kind, app.rows[1].id.clone()));
+            let l = layout(&app);
+            assert_eq!(
+                l.dialog.bottom - l.dialog.top,
+                if compact { 220 } else { 160 }
+            );
+            assert_eq!(l.dialog_ok.right, l.dialog.right - 28);
+            assert_eq!(l.dialog_ok.left - l.dialog_cancel.right, 20);
+            assert!(l.dialog_warning.bottom < l.dialog_ok.top);
+            render(
+                &app,
+                &format!(
+                    "{}-confirm-{name}-layout",
+                    if compact { "compact" } else { "full" }
+                ),
+            );
+        }
+    }
+    app.compact_mode = true;
+    app.rows[0].five_hour = Some(100);
+    app.rows[0].weekly = Some(100);
+    app.rows[0].five_hour_reset = Some(now_epoch() + 4 * 3600 + 58 * 60);
+    app.rows[0].weekly_reset = Some(now_epoch() + 4 * 86400 + 14 * 3600);
     app.confirm = None;
+    render(&app, "compact-quota-alignment");
     app.add_menu = true;
     render(&app, "compact-add-menu");
     app.add_menu = false;
@@ -390,9 +458,18 @@ fn compact_custom_menu_switch_delete_and_add_stay_inside_the_panel() {
     );
     assert_eq!(app.confirm, Some((Confirm::Delete, app.rows[1].id.clone())));
     app.confirm = None;
+    finish_context_menu_motion(&mut app);
     clicked(&mut app, l.add.left + 4, l.add.top + 4);
     assert!(app.compact_mode && app.add_menu);
-    assert!(layout(&app).menu.unwrap().right <= COMPACT_WIDTH);
+    let add_menu = layout(&app);
+    assert!(add_menu.menu.unwrap().right <= COMPACT_WIDTH);
+    assert!(add_menu.menu_private_login.bottom <= compact_height(&app) - COMPACT_FOOTER);
+    update_pointer_hover(
+        &mut app,
+        add_menu.menu_private_login.left + 4,
+        add_menu.menu_private_login.top + 4,
+    );
+    assert!(matches!(app.hover_item, Some(HoverItem::AddPrivateLogin)));
     app.add_menu = false;
     right_clicked(&mut app, 30, 80);
     assert_eq!(app.context_row, Some(0));
@@ -402,18 +479,268 @@ fn compact_custom_menu_switch_delete_and_add_stay_inside_the_panel() {
         menu.context_delete.left + 8,
         menu.context_delete.top + 8,
     );
-    assert!(
-        app.confirm.is_none(),
-        "the active account cannot be deleted"
+    assert_eq!(
+        app.confirm,
+        Some((Confirm::DeleteBlocked, app.rows[0].id.clone()))
     );
     assert!(app.compact_mode);
 }
 
 #[test]
-fn row_hover_progress_and_top_controls_fit_the_350_panel() {
+fn context_menu_fades_and_slides_in_and_out_before_releasing_its_row() {
+    let mut app = fixture();
+    let row = layout(&app).rows[1];
+    right_clicked(
+        &mut app,
+        (row.left + row.right) / 2,
+        (row.top + row.bottom) / 2,
+    );
+    let opening = app.context_motion.unwrap();
+    let (start_alpha, start_offset) = opening.values(opening.start);
+    assert_eq!(start_alpha, 0.0);
+    assert_eq!(start_offset, 8.0);
+    let (mid_alpha, mid_offset) = opening.values(opening.start + Duration::from_millis(80));
+    assert!(mid_alpha > 0.0 && mid_alpha < 1.0);
+    assert!(mid_offset > 0.0 && mid_offset < 8.0);
+    app.context_motion.as_mut().unwrap().start = Instant::now() - Duration::from_millis(80);
+    render(&app, "context-menu-transition-half");
+    finish_context_menu_motion(&mut app);
+    assert!(app.context_menu_visible());
+    assert!(app.context_motion.is_none());
+
+    close_context_menu(&mut app);
+    let closing = app.context_motion.unwrap();
+    let (start_alpha, start_offset) = closing.values(closing.start);
+    assert_eq!(start_alpha, 1.0);
+    assert_eq!(start_offset, 0.0);
+    let (mid_alpha, mid_offset) = closing.values(closing.start + Duration::from_millis(80));
+    assert!(mid_alpha > 0.0 && mid_alpha < 1.0);
+    assert!(mid_offset > 0.0 && mid_offset < 8.0);
+    app.context_motion.as_mut().unwrap().start = Instant::now() - Duration::from_millis(80);
+    render(&app, "context-menu-transition-closing");
+    assert!(!app.context_menu_visible());
+    assert_eq!(
+        app.context_row,
+        Some(1),
+        "keep the selected row during fade-out"
+    );
+    finish_context_menu_motion(&mut app);
+    assert!(app.context_row.is_none());
+}
+
+#[test]
+fn reset_credit_is_right_click_only_warns_above_twenty_percent_and_disables_without_cards() {
+    let mut app = fixture();
+    let row = layout(&app).rows[1];
+    right_clicked(
+        &mut app,
+        (row.left + row.right) / 2,
+        (row.top + row.bottom) / 2,
+    );
+    let menu = layout(&app);
+    let bounds = menu.context_menu.unwrap();
+    assert_eq!(menu.context_switch.top, menu.context_refresh.bottom);
+    assert_eq!(menu.context_reset.top, menu.context_switch.bottom);
+    assert_eq!(menu.context_delete.top, menu.context_reset.bottom);
+    assert!(bounds.bottom <= app.full_height);
+    update_pointer_hover(
+        &mut app,
+        menu.context_reset.left + 8,
+        menu.context_reset.top + 8,
+    );
+    assert_eq!(app.hover_item, Some(HoverItem::ContextReset));
+    clicked(
+        &mut app,
+        menu.context_reset.left + 8,
+        menu.context_reset.top + 8,
+    );
+    assert_eq!(
+        app.confirm,
+        Some((Confirm::ResetCredit, app.rows[1].id.clone()))
+    );
+    assert!(has_quota_above_20(&app.rows[1]));
+    assert!(layout(&app).dialog_warning.bottom < layout(&app).dialog_cancel.top);
+    render(&app, "confirm-reset-credit-warning");
+    let dialog = layout(&app);
+    clicked(
+        &mut app,
+        dialog.dialog_cancel.left + 4,
+        dialog.dialog_cancel.top + 4,
+    );
+    assert!(app.confirm.is_none());
+
+    app.rows[1].reset_credits = Some(0);
+    right_clicked(
+        &mut app,
+        (row.left + row.right) / 2,
+        (row.top + row.bottom) / 2,
+    );
+    let menu = layout(&app);
+    update_pointer_hover(
+        &mut app,
+        menu.context_reset.left + 8,
+        menu.context_reset.top + 8,
+    );
+    assert_ne!(app.hover_item, Some(HoverItem::ContextReset));
+    assert!(!clickable(
+        &app,
+        menu.context_reset.left + 8,
+        menu.context_reset.top + 8
+    ));
+    render(&app, "context-reset-credit-disabled");
+}
+
+#[test]
+fn reset_refresh_runs_after_an_inflight_quota_read_finishes() {
+    let mut app = fixture();
+    let id = app.rows[1].id.clone();
+    let home = PathBuf::from("isolated-reset-profile");
+    app.homes.insert(id.clone(), home.clone());
+    app.usage_pending.insert(id.clone());
+    app.usage_refresh_after_current.insert(id.clone());
+    let (result_tx, result_rx) = mpsc::channel();
+    app.rx = result_rx;
+    result_tx
+        .send(Message::Usage {
+            id: id.clone(),
+            result: Ok(usage::Usage::default()),
+        })
+        .unwrap();
+    let (request_tx, request_rx) = mpsc::channel();
+    app.tx = request_tx;
+
+    drain(&mut app);
+
+    let request = request_rx.try_recv().unwrap();
+    assert_eq!(request.id, id);
+    assert_eq!(request.home, home);
+    assert!(app.usage_pending.contains(&request.id));
+    assert!(app.rows[1].loading);
+}
+
+#[test]
+fn reset_credit_confirmation_reuses_idempotency_key_and_only_closes_after_result() {
+    for compact in [false, true] {
+        let mut app = fixture();
+        app.compact_mode = compact;
+        app.dialog_motion.enabled = true;
+        let id = app.rows[1].id.clone();
+        open_confirmation(&mut app, Confirm::ResetCredit, id.clone());
+        dialogs_ui::finish_for_test(&mut app);
+        let first_key = reset_key_for(&mut app, &id);
+        assert_eq!(reset_key_for(&mut app, &id), first_key);
+        app.confirm_running = true;
+        app.busy = Some("使用重置卡".into());
+        app.reset_tx
+            .send(ResetNotice {
+                id: id.clone(),
+                result: Err("synthetic uncertain response".into()),
+            })
+            .unwrap();
+        drain(&mut app);
+        assert!(!app.confirm_running && app.confirm.is_some());
+        assert!(app.confirm_error.is_some());
+        assert_eq!(reset_key_for(&mut app, &id), first_key);
+
+        app.confirm_running = true;
+        app.busy = Some("使用重置卡".into());
+        app.reset_tx
+            .send(ResetNotice {
+                id: id.clone(),
+                result: Ok(usage::ResetCreditOutcome::Reset),
+            })
+            .unwrap();
+        drain(&mut app);
+        assert!(app.confirm.is_some() && app.dialog_motion.closing(dialogs_ui::Kind::Confirm));
+        assert!(app.confirm_error.is_none());
+        assert!(!app.reset_keys.contains_key(&id));
+        render(
+            &app,
+            if compact {
+                "compact-confirm-reset-success-fade"
+            } else {
+                "confirm-reset-success-fade"
+            },
+        );
+        dialogs_ui::finish_for_test(&mut app);
+        assert!(app.confirm.is_none());
+    }
+}
+
+#[test]
+fn account_status_and_quota_copy_follow_the_requested_colors_and_periods() {
+    let app = fixture();
+    assert_eq!(status_of(&app.rows[0]).0, "当前使用");
+    assert_eq!(status_of(&app.rows[0]).1, STATUS_ORANGE);
+    assert_eq!(status_of(&app.rows[1]).0, "可用");
+    assert_eq!(status_of(&app.rows[1]).1, STATUS_GREEN);
+    let mut invalid = fixture().rows.remove(1);
+    invalid.error = Some("invalid account".into());
+    assert_eq!(status_of(&invalid).0, "账号不可用");
+    assert_eq!(status_of(&invalid).1, STATUS_GRAY);
+    invalid.error = Some("401 Unauthorized".into());
+    invalid.expired = true;
+    assert_eq!(status_of(&invalid).0, "需重新登录");
+    assert_eq!(status_of(&invalid).1, STATUS_GRAY);
+    assert_eq!(
+        visual::account_meta(&app.rows[3]),
+        "订阅已到期 · 当前是免费账号 · 重置卡2张"
+    );
+    assert_eq!(visual::cycle_name(Some(300)), "5h");
+    assert_eq!(visual::cycle_name(Some(7 * 24 * 60)), "7d");
+    assert_eq!(visual::cycle_name(Some(30 * 24 * 60)), "30天额度");
+    assert_eq!(
+        visual::quota_remaining_label("5h", Some(100)),
+        "（5h）剩余100%"
+    );
+    assert_eq!(
+        visual::quota_remaining_label("7d", Some(35)),
+        "（7d）剩余35%"
+    );
+    assert_eq!(
+        visual::quota_remaining_label("30天额度", Some(0)),
+        "（30天额度）剩余0%"
+    );
+    let quota_area = box_rect(0, 0, 240, 58);
+    assert_eq!(visual::quota_track_rect(&quota_area, false).bottom, 37);
+    assert_eq!(visual::quota_track_rect(&quota_area, true).bottom, 30);
+    assert_eq!(
+        visual::reset_in(Some(now_epoch() + 3 * 3600 + 25 * 60)),
+        "3小时25分后重置"
+    );
+    assert_eq!(
+        visual::reset_in(Some(now_epoch() + 3 * 86400 + 22 * 3600)),
+        "3天22小时后重置"
+    );
+
+    let mut free = fixture();
+    free.rows[3].error = None;
+    free.rows[3].expired = false;
+    free.rows[3].reset_credits = Some(0);
+    free.rows[3].active_until = None;
+    free.rows[3].quotas = vec![usage::QuotaWindow {
+        limit: "Codex".into(),
+        duration_minutes: Some(30 * 24 * 60),
+        remaining: Some(0),
+        resets_at: Some(now_epoch() + 29 * 86400 + 8 * 3600),
+        period_label: None,
+        detail: None,
+    }];
+    assert_eq!(visible_quota_windows(&free.rows[3]).len(), 1);
+    assert_eq!(
+        visual::account_meta(&free.rows[3]),
+        "订阅已到期 · 当前是免费账号 · 重置卡0张"
+    );
+    render(&free, "free-thirty-day-single");
+    free.compact_mode = true;
+    render(&free, "compact-free-thirty-day-single");
+}
+
+#[test]
+fn row_hover_progress_and_top_controls_fit_the_440_panel() {
     let mut app = fixture();
     app.compact_mode = true;
-    assert_eq!(COMPACT_WIDTH, 350);
+    assert_eq!(COMPACT_WIDTH, 440);
     let l = compact_layout(&app);
     assert!(l.refresh_all.right < l.privacy.left);
     let card = l.cards[1];
@@ -433,6 +760,7 @@ fn row_hover_progress_and_top_controls_fit_the_350_panel() {
         menu.context_delete.top + 4,
     );
     assert!(app.hover_item == Some(HoverItem::ContextDelete));
+    finish_context_menu_motion(&mut app);
     render(&app, "compact-context-menu");
 }
 
@@ -574,6 +902,116 @@ fn double_click_refreshes_current_card_and_refresh_result_is_reported() {
 }
 
 #[test]
+fn successful_usage_refresh_replaces_stale_subscription_plan() {
+    let mut app = fixture();
+    let id = app.rows[0].id.clone();
+    app.rows[0].plan = Some("plus".into());
+    app.rows[0].active_until = Some("2026-12-31".into());
+    let (tx, requests) = mpsc::channel();
+    app.tx = tx;
+    let (results, rx) = mpsc::channel();
+    app.rx = rx;
+    app.homes
+        .insert(id.clone(), PathBuf::from("synthetic-home"));
+    refresh_one(&mut app, 0);
+    let request = requests.try_recv().unwrap();
+    results
+        .send(Message::Usage {
+            id: request.id,
+            result: Ok(usage::Usage {
+                plan: Some("free".into()),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    drain(&mut app);
+    let row = app.rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row.plan.as_deref(), Some("free"));
+    assert_eq!(row.active_until, None);
+}
+
+#[test]
+fn every_returned_quota_window_fits_both_panels_and_plan_labels_use_categories() {
+    let mut app = fixture();
+    app.rows[0].quotas = vec![
+        usage::QuotaWindow {
+            limit: "Codex".into(),
+            duration_minutes: Some(60),
+            remaining: Some(80),
+            resets_at: Some(now_epoch() + 3600),
+            period_label: None,
+            detail: None,
+        },
+        usage::QuotaWindow {
+            limit: "Codex".into(),
+            duration_minutes: Some(240),
+            remaining: Some(70),
+            resets_at: Some(now_epoch() + 3600),
+            period_label: None,
+            detail: None,
+        },
+        usage::QuotaWindow {
+            limit: "Codex".into(),
+            duration_minutes: Some(1440),
+            remaining: Some(60),
+            resets_at: Some(now_epoch() + 3600),
+            period_label: None,
+            detail: None,
+        },
+        usage::QuotaWindow {
+            limit: "Codex".into(),
+            duration_minutes: None,
+            remaining: Some(68),
+            resets_at: Some(now_epoch() + 86400),
+            period_label: Some("用量上限".into()),
+            detail: Some("已用 8000 / 25000".into()),
+        },
+        usage::QuotaWindow {
+            limit: "Codex".into(),
+            duration_minutes: None,
+            remaining: None,
+            resets_at: None,
+            period_label: Some("Credits".into()),
+            detail: Some("12.50 credits".into()),
+        },
+        usage::QuotaWindow {
+            limit: "Workspace".into(),
+            duration_minutes: Some(4320),
+            remaining: Some(50),
+            resets_at: Some(now_epoch() + 3600),
+            period_label: None,
+            detail: None,
+        },
+        usage::QuotaWindow {
+            limit: "Workspace".into(),
+            duration_minutes: Some(10080),
+            remaining: Some(40),
+            resets_at: Some(now_epoch() + 3600),
+            period_label: None,
+            detail: None,
+        },
+    ];
+    assert_eq!(visible_quota_windows(&app.rows[0]).len(), 2);
+    assert_eq!(
+        visible_quota_windows(&app.rows[0])
+            .iter()
+            .map(|window| window.duration_minutes)
+            .collect::<Vec<_>>(),
+        vec![Some(60), Some(240)]
+    );
+    assert_eq!(full_row_height(&app.rows[0]), DATA_ROW);
+    app.rows[1].quotas = app.rows[0].quotas.clone();
+    assert_eq!(compact_card_height(&app.rows[1]), 108);
+    assert_eq!(plan_name("plus"), "Plus");
+    assert_eq!(plan_name("free"), "Free");
+    assert_eq!(plan_name("prolite"), "Pro");
+    assert_eq!(plan_name("new_workspace_plan"), "其他");
+    render(&app, "dynamic-quotas-full");
+    app.compact_mode = true;
+    render(&app, "dynamic-quotas-compact");
+}
+
+#[test]
 fn refresh_settings_validate_cancel_and_persist_without_touching_user_files() {
     assert!(settings_ui::validate("1", "60").is_err());
     assert!(settings_ui::validate("121", "60").is_err());
@@ -710,8 +1148,10 @@ fn full_and_compact_context_refresh_routes_only_the_selected_account() {
         );
         assert_eq!(requests.try_recv().unwrap().id, app.rows[1].id);
         assert!(requests.try_recv().is_err());
+        finish_context_menu_motion(&mut app);
         assert!(app.rows[1].loading && app.context_row.is_none());
         right_clicked(&mut app, row.left + 8, row.top + 8);
+        finish_context_menu_motion(&mut app);
         render(
             &app,
             if compact {
@@ -801,6 +1241,7 @@ fn context_menu_keeps_the_account_highlight_when_pointer_moves_to_menu() {
         } else {
             assert_eq!(app.hover_row, Some(1));
         }
+        finish_context_menu_motion(&mut app);
         render(
             &app,
             if compact {
@@ -850,20 +1291,21 @@ fn close_button_hides_both_views_to_tray_and_tray_click_restores_the_mode() {
 }
 
 #[test]
-fn quota_colors_match_percentage_and_fill_in_all_three_views() {
+fn quota_tracks_and_warning_text_follow_remaining_in_all_three_views() {
     let mut app = fixture();
     let graphics = Graphics::new().unwrap();
     let fonts = app.fonts.as_ref().unwrap();
     for (value, expected) in [
         (0, QUOTA_RED),
         (1, QUOTA_RED),
-        (4, QUOTA_RED),
-        (5, QUOTA_ORANGE),
-        (19, QUOTA_ORANGE),
-        (20, GREEN),
-        (100, GREEN),
+        (9, QUOTA_RED),
+        (10, QUOTA_ORANGE),
+        (20, QUOTA_ORANGE),
+        (29, QUOTA_ORANGE),
+        (30, MUTED),
+        (31, MUTED),
+        (100, MUTED),
     ] {
-        assert_eq!(bar_color(value), expected);
         app.rows[0].five_hour = Some(value);
         app.rows[0].weekly = Some(value);
         let row = &app.rows[0];
@@ -888,24 +1330,41 @@ fn quota_colors_match_percentage_and_fill_in_all_three_views() {
                     .zip(channels)
                     .all(|(a, b)| a.abs_diff(b) <= 3)
             };
-            let text = &pixels[..(width * 20 * 4) as usize];
+            let text_height = if compact { 20 } else { 24 };
+            let text = &pixels[..(width * text_height * 4) as usize];
             assert!(
                 text.chunks_exact(4).any(|p| is_color(p, expected)),
-                "percentage must have exact fill color at {value}%"
+                "quota text must use its default or warning color at {value}%"
             );
-            let track_top = if thin { 23 } else { 32 };
-            let track_height = if thin { 3 } else { 6 };
+            let left_has_color = text
+                .chunks_exact(4)
+                .enumerate()
+                .any(|(i, p)| i % (width as usize) < 85 && is_color(p, expected));
+            let right_has_color = text
+                .chunks_exact(4)
+                .enumerate()
+                .any(|(i, p)| i % (width as usize) >= 95 && is_color(p, expected));
+            assert!(
+                left_has_color && right_has_color,
+                "the whole quota line shares its text color"
+            );
+            let track_top = if compact { 24 } else { 31 };
+            let track_height = 6;
             let bar = &pixels[(width * track_top * 4) as usize
                 ..(width * (track_top + track_height) * 4) as usize];
             if value == 0 {
                 assert!(
-                    !bar.chunks_exact(4).any(|p| is_color(p, QUOTA_RED)),
+                    !bar.chunks_exact(4)
+                        .any(|p| [QUOTA_FILL, QUOTA_ORANGE, QUOTA_RED]
+                            .iter()
+                            .any(|&color| is_color(p, color))),
                     "zero is an empty track"
                 );
             } else if value >= 5 {
                 assert!(
-                    bar.chunks_exact(4).any(|p| is_color(p, expected)),
-                    "fill color must agree with number"
+                    bar.chunks_exact(4)
+                        .any(|p| is_color(p, quota_fill_color(value))),
+                    "progress fill must follow the 9/10 and 29/30 boundaries"
                 );
             }
         }
@@ -954,10 +1413,10 @@ fn offscreen_quota_boundaries_and_explicit_outer_shadow() {
     app.rows.clear();
     for (i, value) in [
         Some(100),
-        Some(20),
-        Some(19),
-        Some(5),
-        Some(4),
+        Some(30),
+        Some(29),
+        Some(10),
+        Some(9),
         Some(1),
         Some(0),
         None,
@@ -1562,7 +2021,11 @@ fn update_dialog_fits_both_views_and_never_obscures_settings_actions() {
     let mut app = fixture();
     settings_ui::open(&mut app);
     let rects = settings_ui::form_rects(&app);
-    assert!(rects[8].right < rects[3].left && rects[3].right < rects[4].left);
+    assert!(
+        rects[8].right < rects[9].left
+            && rects[9].right < rects[3].left
+            && rects[3].right < rects[4].left
+    );
     assert_eq!(rects[8].top - rects[5].bottom, 30);
     assert_eq!(rects[6].left - rects[5].right, 12);
     for pair in [rects[1], rects[2], rects[7], rects[5]].windows(2) {
@@ -1597,6 +2060,42 @@ fn update_dialog_fits_both_views_and_never_obscures_settings_actions() {
     app.updates.checker.pending = Some(("0.5.0".into(), true));
     updates_ui::tick(&mut app);
     render(&app, "settings-update-350");
+}
+
+#[test]
+fn settings_website_opens_the_official_url_without_saving_or_closing_the_form() {
+    let mut app = fixture();
+    settings_ui::open(&mut app);
+    app.settings.as_mut().unwrap().active = "17".into();
+    let area = settings_ui::form_rects(&app)[9];
+    let mut opened = false;
+    settings_ui::clicked_with_opener(&mut app, area.left + 4, area.top + 4, |url| {
+        assert_eq!(url, "https://www.imtr.cn/codex-switch/");
+        opened = true;
+        Ok(())
+    });
+    assert!(opened);
+    assert_eq!(app.settings.as_ref().unwrap().active, "17");
+    assert_eq!(app.refresh_active_minutes, 5);
+    settings_ui::clicked_with_opener(&mut app, area.left + 4, area.top + 4, |_| {
+        Err(anyhow::anyhow!("synthetic browser failure"))
+    });
+    assert!(app
+        .settings
+        .as_ref()
+        .unwrap()
+        .error
+        .as_ref()
+        .unwrap()
+        .contains("无法打开官方网站"));
+    for height in [MIN_HEIGHT, 480, HEIGHT] {
+        app.full_height = height;
+        let rects = settings_ui::form_rects(&app);
+        for index in [8, 9, 3, 4] {
+            assert!(rects[index].left > rects[0].left && rects[index].right < rects[0].right);
+            assert!(rects[index].top >= rects[0].top && rects[index].bottom < rects[0].bottom);
+        }
+    }
 }
 
 #[test]
@@ -1667,6 +2166,279 @@ fn reopening_settings_resets_feedback_and_detaches_late_check_results() {
 }
 
 #[test]
+fn modal_settings_fades_keep_content_until_close_and_block_clicks_during_transition() {
+    let mut app = fixture();
+    app.dialog_motion.enabled = true;
+    settings_ui::open(&mut app);
+    assert!(app.settings.is_some() && app.dialog_motion.animating());
+    let cancel = settings_ui::form_rects(&app)[3];
+    clicked(&mut app, cancel.left + 4, cancel.top + 4);
+    assert!(app.settings.is_some());
+    dialogs_ui::phase_for_test(&mut app, dialogs_ui::Kind::Settings, 80);
+    let alpha = app.dialog_motion.opacity(dialogs_ui::Kind::Settings);
+    assert!(alpha > 0.45 && alpha < 0.65);
+    render(&app, "settings-fade-in-half");
+    let graphics = Graphics::new().unwrap();
+    let pixels = |app: &App| {
+        graphics
+            .render_bitmap(WIDTH as u32, HEIGHT as u32, 1.0, |canvas| {
+                paint(app, canvas, WIDTH, HEIGHT)
+            })
+            .unwrap()
+    };
+    let half = pixels(&app);
+    dialogs_ui::finish_for_test(&mut app);
+    assert!(!app.dialog_motion.animating());
+    assert_eq!(app.dialog_motion.opacity(dialogs_ui::Kind::Settings), 1.0);
+    render(&app, "settings-fade-open");
+    let open = pixels(&app);
+    // An unobstructed point outside the dialog sees the dimming fade too.
+    let sample = ((100 * WIDTH + 10) * 4) as usize;
+    assert!(
+        half[sample] > open[sample] + 10,
+        "actual D2D group opacity must change the rendered pixels"
+    );
+    app.settings.as_mut().unwrap().active = "17".into();
+    settings_ui::close(&mut app);
+    assert!(app.settings.is_some() && app.dialog_motion.closing(dialogs_ui::Kind::Settings));
+    assert_eq!(app.settings.as_ref().unwrap().active, "17");
+    dialogs_ui::phase_for_test(&mut app, dialogs_ui::Kind::Settings, 80);
+    let alpha = app.dialog_motion.opacity(dialogs_ui::Kind::Settings);
+    assert!(alpha > 0.35 && alpha < 0.55);
+    render(&app, "settings-fade-out-half");
+    settings_ui::close(&mut app);
+    assert!(app.dialog_motion.opacity(dialogs_ui::Kind::Settings) <= alpha);
+    dialogs_ui::finish_for_test(&mut app);
+    assert!(app.settings.is_none() && !app.dialog_motion.animating());
+    assert_eq!(
+        app.refresh_active_minutes, 5,
+        "cancel does not save edited settings"
+    );
+    render(&app, "settings-fade-closed");
+}
+
+#[test]
+fn switch_modal_stays_open_while_queued_blocks_duplicate_actions_and_fades_only_after_success() {
+    for compact in [false, true] {
+        let mut app = fixture();
+        app.compact_mode = compact;
+        app.dialog_motion.enabled = true;
+        let id = app.rows[1].id.clone();
+        open_confirmation(&mut app, Confirm::Switch, id.clone());
+        dialogs_ui::phase_for_test(&mut app, dialogs_ui::Kind::Confirm, 80);
+        render(
+            &app,
+            if compact {
+                "compact-confirm-fade-half"
+            } else {
+                "confirm-fade-half"
+            },
+        );
+        assert!(
+            !begin_switch_dialog(&mut app),
+            "opening animation is not interactive"
+        );
+        dialogs_ui::finish_for_test(&mut app);
+        assert!(begin_switch_dialog(&mut app));
+        assert!(!begin_switch_dialog(&mut app));
+        let rects = layout(&app);
+        clicked(
+            &mut app,
+            rects.dialog_cancel.left + 4,
+            rects.dialog_cancel.top + 4,
+        );
+        clicked(&mut app, rects.dialog_ok.left + 4, rects.dialog_ok.top + 4);
+        assert_eq!(app.confirm, Some((Confirm::Switch, id.clone())));
+        assert!(app.confirm_running);
+        app.switch_tx
+            .send(Ok(SwitchNotice {
+                message: QUEUED_SWITCH_NOTICE.into(),
+                finished: false,
+            }))
+            .unwrap();
+        drain(&mut app);
+        assert!(app.confirm_running && app.confirm.is_some());
+        app.notice = Some("刷新成功".into());
+        assert_eq!(app.confirm_progress.as_deref(), Some(QUEUED_SWITCH_NOTICE));
+        render(
+            &app,
+            if compact {
+                "compact-confirm-switching"
+            } else {
+                "confirm-switching"
+            },
+        );
+        app.switch_tx
+            .send(Err(
+                "synthetic backend rejected switch; account unchanged".into()
+            ))
+            .unwrap();
+        drain(&mut app);
+        assert!(!app.confirm_running && app.confirm_error.is_some());
+        assert!(app.confirm.is_some() && !app.dialog_motion.closing(dialogs_ui::Kind::Confirm));
+        render(
+            &app,
+            if compact {
+                "compact-confirm-switch-failed"
+            } else {
+                "confirm-switch-failed"
+            },
+        );
+        assert!(begin_switch_dialog(&mut app));
+        assert!(app.confirm_error.is_none());
+        // Deliver the successful UI completion without reading real user files
+        // or starting a worker. Actual authentication is covered by fake RPC tests.
+        complete_switch_dialog(&mut app, None);
+        assert!(app.confirm.is_some() && app.dialog_motion.closing(dialogs_ui::Kind::Confirm));
+        assert!(!begin_switch_dialog(&mut app));
+        dialogs_ui::phase_for_test(&mut app, dialogs_ui::Kind::Confirm, 80);
+        render(
+            &app,
+            if compact {
+                "compact-confirm-success-fade"
+            } else {
+                "confirm-success-fade"
+            },
+        );
+        dialogs_ui::finish_for_test(&mut app);
+        assert!(app.confirm.is_none() && !app.dialog_motion.animating());
+        assert!(!app.confirm_running);
+    }
+}
+
+#[test]
+fn update_modal_fades_over_settings_and_restores_the_existing_form() {
+    let mut app = fixture();
+    app.dialog_motion.enabled = true;
+    settings_ui::open(&mut app);
+    dialogs_ui::finish_for_test(&mut app);
+    app.settings.as_mut().unwrap().active = "9".into();
+    app.updates.checker.pending = Some(("0.9.0".into(), true));
+    updates_ui::tick(&mut app);
+    assert!(app.updates.dialog.is_some() && app.dialog_motion.animating());
+    dialogs_ui::phase_for_test(&mut app, dialogs_ui::Kind::Update, 80);
+    render(&app, "update-fade-over-settings");
+    assert!(updates_ui::keyboard(&mut app, 27));
+    assert!(
+        app.updates.dialog.is_some(),
+        "opening transition consumes input"
+    );
+    dialogs_ui::finish_for_test(&mut app);
+    updates_ui::keyboard(&mut app, 27);
+    assert!(app.updates.dialog.is_some() && app.dialog_motion.closing(dialogs_ui::Kind::Update));
+    dialogs_ui::finish_for_test(&mut app);
+    assert!(app.updates.dialog.is_none() && app.settings.is_some());
+    assert_eq!(app.settings.as_ref().unwrap().active, "9");
+    assert!(!app.dialog_motion.animating());
+}
+
+#[test]
+fn connection_badge_retries_on_request_in_both_states_and_coalesces_clicks() {
+    for established in [false, true] {
+        let mut app = fixture();
+        app.connection_established = established;
+        app.connection_probe_only = true;
+        let area = layout(&app).connection;
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            app.scale = scale;
+            let x = dip(&app, px(&app, area.left + 40));
+            let y = dip(&app, px(&app, area.top + 10));
+            assert!(clickable(&app, x, y));
+            assert!(hover_item_at(&app, x, y) == Some(HoverItem::Connection));
+            clicked(&mut app, x, y);
+            assert!(!app.connection_probe_only);
+            assert!(app.connection_check.is_some_and(|at| at <= Instant::now()));
+            assert!(!app.connecting && app.busy.is_none());
+        }
+        app.scale = 1.0;
+        app.hover_item = Some(HoverItem::Connection);
+        render(
+            &app,
+            if established {
+                "connection-button-ready"
+            } else {
+                "connection-button-retry"
+            },
+        );
+        // Do not run tick or start a real worker. Simulate the dispatched
+        // request: new clicks must not schedule another attempt during it.
+        app.connecting = true;
+        app.busy = Some("synthetic connection".into());
+        app.connection_check = None;
+        assert!(!clickable(&app, area.left + 40, area.top + 10));
+        clicked(&mut app, area.left + 40, area.top + 10);
+        assert!(app.connection_check.is_none());
+        app.switch_tx
+            .send(Err("synthetic manual failure".into()))
+            .unwrap();
+        drain(&mut app);
+        assert!(app
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("synthetic manual failure"));
+        assert!(app.connection_probe_only && app.connection_check.is_some());
+        render(&app, "connection-button-failed");
+        // A later explicit click can retry even after the timer has returned
+        // to read-only health checking.
+        clicked(&mut app, area.left + 40, area.top + 10);
+        assert!(!app.connection_probe_only);
+        settings_ui::open(&mut app);
+        let pending = app.connection_check;
+        clicked(&mut app, area.left + 40, area.top + 10);
+        assert_eq!(app.connection_check, pending);
+        assert!(app.settings.is_some());
+    }
+}
+
+#[test]
+fn failed_connection_keeps_readonly_health_checks_and_late_readiness_repairs_the_badge() {
+    let mut app = fixture();
+    app.connecting = true;
+    app.connection_established = false;
+    app.busy = Some("synthetic setup".into());
+    app.switch_tx
+        .send(Err("synthetic initialization timeout".into()))
+        .unwrap();
+    drain(&mut app);
+    assert!(!app.connection_established && app.connection_probe_only);
+    assert!(app.connection_check.is_some());
+    render(&app, "connection-waiting");
+    let failure_notice = app.notice.clone();
+    // A periodic read-only failure must not restart setup or repeatedly replace
+    // the user's message. No real worker or connection is created in this test.
+    app.connecting = true;
+    app.switch_tx
+        .send(Err("synthetic still unready".into()))
+        .unwrap();
+    drain(&mut app);
+    assert_eq!(app.notice, failure_notice);
+    assert!(app.connection_probe_only && app.connection_check.is_some());
+    app.connecting = true;
+    app.switch_tx
+        .send(Ok(SwitchNotice {
+            message: String::new(),
+            finished: true,
+        }))
+        .unwrap();
+    drain(&mut app);
+    assert!(app.connection_established && app.connection_probe_only);
+    assert!(app.notice.is_none());
+    assert_eq!(visual::connection_label(&app).0, "无感连接已就绪");
+    render(&app, "connection-ready");
+    // A manual operation also schedules a fresh read-only probe; it must not
+    // leave a stale failed badge until the application is restarted.
+    app.connection_check = None;
+    app.switch_tx
+        .send(Err("synthetic manual failure".into()))
+        .unwrap();
+    drain(&mut app);
+    assert!(
+        app.connection_probe_only && app.connection_check.is_some_and(|at| at <= Instant::now())
+    );
+}
+
+#[test]
 fn settings_stays_available_during_connection_and_radio_clicks_never_add_a_background() {
     for failed in [false, true] {
         let mut app = fixture();
@@ -1733,6 +2505,228 @@ fn settings_stays_available_during_connection_and_radio_clicks_never_add_a_backg
         assert!(
             app.settings.is_none(),
             "account switch retains its existing guard"
+        );
+    }
+}
+
+#[test]
+fn free_accounts_follow_paid_accounts_without_changing_row_identity() {
+    let mut app = fixture();
+    app.rows[1].plan = Some("FREE".into());
+    app.rows[3].plan = Some("plus".into());
+    assert_eq!(account_display_order(&app), vec![0, 2, 3, 1]);
+    for compact in [false, true] {
+        app.compact_mode = compact;
+        let rects = if compact {
+            compact_layout(&app).cards
+        } else {
+            layout(&app).rows
+        };
+        assert!(rects[2].top < rects[3].top && rects[3].top < rects[1].top);
+        for index in [1, 2, 3] {
+            assert_eq!(
+                account_at(&app, rects[index].left + 8, rects[index].top + 8),
+                Some(index)
+            );
+        }
+        render(
+            &app,
+            if compact {
+                "compact-free-last"
+            } else {
+                "full-free-last"
+            },
+        );
+    }
+    app.rows[1].plan = Some("pro".into());
+    assert_eq!(account_display_order(&app), vec![0, 1, 2, 3]);
+    app.compact_mode = true;
+    let current_bottom = 62 + compact_header_height(&app) - 72;
+    assert_eq!(current_bottom - (142 + 21), 11);
+    let first = compact_layout(&app).cards[1];
+    let (tx, requests) = mpsc::channel();
+    app.tx = tx;
+    app.homes
+        .insert(app.rows[1].id.clone(), PathBuf::from("synthetic-home"));
+    double_clicked(&mut app, first.left + 12, first.top + 8);
+    assert_eq!(requests.try_recv().unwrap().id, app.rows[1].id);
+}
+
+#[test]
+fn subscription_categories_match_the_selected_palette_and_keep_availability() {
+    let white = rgb(255, 255, 255);
+    let groups: &[(&[&str], &str, (u32, u32))] = &[
+        (
+            &["free", "free_workspace"],
+            "free",
+            (MUTED, rgb(226, 232, 240)),
+        ),
+        (&["go"], "go", (white, rgb(0, 179, 145))),
+        (&["plus"], "plus", (white, rgb(77, 133, 255))),
+        (
+            &["pro", "prolite", "promax"],
+            "pro",
+            (white, rgb(76, 175, 80)),
+        ),
+        (
+            &[
+                "team",
+                "business",
+                "self_serve_business_prolite",
+                "self_serve_business_usage_based",
+            ],
+            "team",
+            (white, rgb(213, 99, 0)),
+        ),
+        (
+            &["edu", "education", "edu_plus", "edu_pro"],
+            "edu",
+            (white, rgb(41, 45, 49)),
+        ),
+        (
+            &[
+                "enterprise",
+                "ent26",
+                "enterprise_cbp_automation",
+                "enterprise_cbp_usage_based",
+                "sci",
+                "sci_plus",
+                "unknown",
+                "new_workspace_plan",
+                "",
+            ],
+            "其他",
+            (white, rgb(113, 118, 128)),
+        ),
+    ];
+    for &(plans, category, colors) in groups {
+        for plan in plans {
+            let expected_label = match category {
+                "free" => "Free",
+                "go" => "Go",
+                "plus" => "Plus",
+                "pro" => "Pro",
+                "team" => "Team",
+                "edu" => "Edu",
+                _ => "其他",
+            };
+            assert_eq!(plan_name(plan), expected_label);
+            assert_eq!(plan_colors(plan), colors);
+            assert_eq!(plan_name(&plan.to_uppercase()), expected_label);
+        }
+    }
+    let mut app = fixture();
+    assert_eq!(status_of(&app.rows[1]).1, STATUS_GREEN);
+    assert_eq!(status_of(&app.rows[0]).1, STATUS_ORANGE);
+    app.rows.clear();
+    for (index, plan) in [
+        "free_workspace",
+        "go",
+        "plus",
+        "promax",
+        "self_serve_business_prolite",
+        "edu_pro",
+        "enterprise",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut row = fixture().rows.remove(0);
+        row.id = format!("palette-{index}");
+        row.label = format!("account-{index}@example.com");
+        row.plan = Some((*plan).into());
+        row.is_active = index == 2;
+        app.rows.push(row);
+    }
+    assert_eq!(account_display_order(&app), vec![1, 2, 3, 4, 5, 6, 0]);
+    render(&app, "subscription-palette-full");
+    app.compact_mode = true;
+    render(&app, "subscription-palette-compact");
+    app.compact_scroll = compact_max_scroll(&app);
+    render(&app, "subscription-palette-compact-bottom");
+    assert!(visual::account_meta(&app.rows[0]).contains("当前是免费账号"));
+    app.rows[6].plan = None;
+    render(&app, "subscription-palette-missing-type");
+}
+
+#[test]
+fn locating_current_account_highlights_its_identity_then_stops_redrawing() {
+    let mut app = fixture();
+    many_rows(&mut app);
+    locate_current(&mut app);
+    let (id, started) = app.locate_focus.clone().unwrap();
+    assert_eq!(id, app.rows.last().unwrap().id);
+    let rect = layout(&app).rows.last().copied().unwrap();
+    assert!(rect.top >= layout(&app).header.bottom && rect.bottom <= app.full_height - FOOTER);
+    render(&app, "full-locate-focus");
+    app.locate_focus.as_mut().unwrap().1 = Instant::now() - Duration::from_millis(1100);
+    render(&app, "full-locate-focus-fading");
+    assert!(tick_locate_focus(
+        &mut app,
+        started + Duration::from_secs(3)
+    ));
+    assert!(app.locate_focus.is_none());
+    assert!(!tick_locate_focus(
+        &mut app,
+        started + Duration::from_secs(4)
+    ));
+    render(&app, "full-locate-focus-finished");
+}
+
+#[test]
+fn locate_focus_outline_survives_row_separator_at_every_dpi() {
+    let mut app = fixture();
+    app.rows[0].is_active = false;
+    app.rows[1].is_active = true;
+    app.hover_row = Some(1);
+    locate_current(&mut app);
+    let row = layout(&app).rows[1];
+    let graphics = Graphics::new().unwrap();
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        app.locate_focus.as_mut().unwrap().1 = Instant::now();
+        let width = (WIDTH as f32 * scale).round() as u32;
+        let height = (app.full_height as f32 * scale).round() as u32;
+        let pixels = graphics
+            .render_bitmap(width, height, scale, |canvas| {
+                paint(&app, canvas, WIDTH, app.full_height)
+            })
+            .unwrap();
+        let accent = [(ACCENT >> 16) as u8, (ACCENT >> 8) as u8, ACCENT as u8];
+        let has_blue_near = |x: f32, y: f32| {
+            let x = (x * scale).round() as i32;
+            let y = (y * scale).round() as i32;
+            (-2..=2).any(|dy| {
+                (-2..=2).any(|dx| {
+                    let (px, py) = (x + dx, y + dy);
+                    if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 {
+                        return false;
+                    }
+                    let start = (py as usize * width as usize + px as usize) * 4;
+                    pixels[start..start + 3]
+                        .iter()
+                        .zip(accent)
+                        .all(|(a, b)| a.abs_diff(b) < 32)
+                })
+            })
+        };
+        let mid_x = (row.left + row.right) as f32 / 2.0;
+        let mid_y = (row.top + row.bottom) as f32 / 2.0;
+        for (edge, x, y) in [
+            ("top", mid_x, row.top as f32 + 0.5),
+            ("bottom", mid_x, row.bottom as f32 - 0.5),
+            ("left", row.left as f32 + 0.5, mid_y),
+            ("right", row.right as f32 - 0.5, mid_y),
+        ] {
+            assert!(
+                has_blue_near(x, y),
+                "missing {edge} border at {scale} scale"
+            );
+        }
+        save_preview(
+            &format!("full-focus-outline-{}", (scale * 100.0) as u32),
+            width,
+            height,
+            pixels,
         );
     }
 }

@@ -17,13 +17,14 @@ $p = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
 if (-not $p) { exit 3 }
 [xml]$m = Get-Content -LiteralPath (Join-Path $p.InstallLocation 'AppxManifest.xml')
 $a = @($m.Package.Applications.Application)[0]
-@{ executable = (Join-Path $p.InstallLocation $a.Executable); appId = ($p.PackageFamilyName + '!' + $a.Id) } | ConvertTo-Json -Compress
+@{ executable = (Join-Path $p.InstallLocation $a.Executable); appId = ($p.PackageFamilyName + '!' + $a.Id); version = $p.Version.ToString() } | ConvertTo-Json -Compress
 "#;
 
 #[derive(Debug, Clone)]
 pub struct Installation {
     pub executable: PathBuf,
     pub aumid: Option<String>,
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,7 @@ impl Desktop {
                 installation: Installation {
                     executable,
                     aumid: None,
+                    version: None,
                 },
             });
         }
@@ -60,6 +62,7 @@ impl Desktop {
                     installation: Installation {
                         executable: candidate,
                         aumid: None,
+                        version: None,
                     },
                 });
             }
@@ -202,6 +205,10 @@ fn discover_store_package() -> Result<Option<Installation>> {
     Ok(Some(Installation {
         executable,
         aumid: app_id,
+        version: value
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
     }))
 }
 

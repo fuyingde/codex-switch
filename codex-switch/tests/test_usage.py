@@ -9,8 +9,9 @@ import subprocess
 import tempfile
 import time
 ROOT = Path(__file__).resolve().parents[1]
-FAKE = ROOT / "target/debug/examples/fake_usage.exe"
-HARNESS = ROOT / "target/debug/examples/usage_transport.exe"
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+FAKE = TARGET / "debug/examples/fake_usage.exe"
+HARNESS = TARGET / "debug/examples/usage_transport.exe"
 
 def run():
     with tempfile.TemporaryDirectory(prefix="codex-usage-test-") as temporary:
@@ -18,7 +19,7 @@ def run():
         data = base / "data"
         data.mkdir()
         homes = []
-        scenarios = ["slow-init"] + ["healthy"] * 15 + ["transient", "legacy", "auth", "stale-catalog"]
+        scenarios = ["slow-init"] + ["healthy"] * 15 + ["transient", "legacy", "auth", "stale-catalog", "free", "free-no-quota", "plus", "pro", "team", "prolite", "all-windows"]
         for i, scenario in enumerate(scenarios):
             home = data / "profiles" / f"profile-{i}"
             home.mkdir(parents=True)
@@ -39,8 +40,24 @@ def run():
             for i, result in results.items():
                 if scenarios[i] == "auth":
                     assert "401 Unauthorized" in result["error"], result
+                elif scenarios[i] == "free":
+                    assert result["five"] == 100-i and result["weekly"] is None and result["plan"] == "free", result
+                    assert len(result["windows"]) == 1 and result["windows"][0]["minutes"] == 300, result
+                elif scenarios[i] == "free-no-quota":
+                    assert result["five"] is None and result["weekly"] is None and result["plan"] == "free", result
+                    assert result["windows"] == [], result
+                elif scenarios[i] in ("plus", "pro", "team", "prolite"):
+                    assert result["plan"] == scenarios[i], result
+                elif scenarios[i] == "all-windows":
+                    assert result["plan"] == "free", result
+                    assert {(w["limit"],w["minutes"],w["remaining"]) for w in result["windows"] if w["minutes"] is not None} == {
+                        ("Codex",60,75),("Codex",240,60),("Workspace",4320,90)
+                    }, result
+                    assert {(w["limit"],w["period"],w["remaining"],w["detail"]) for w in result["windows"] if w["period"] is not None} == {
+                        ("Codex","用量上限",68,"已用 8000 / 25000"),("Codex","Credits",None,"12.50 credits")
+                    }, result
                 else:
-                    assert result == {"id":str(i),"five":100-i,"weekly":70,"resets":2}, result
+                    assert result["five"] == 100-i and result["weekly"] == 70 and result["resets"] == 2 and result["plan"] is None, result
             events=[]
             for i,home in enumerate(homes):
                 calls=[]
@@ -77,7 +94,14 @@ def run():
             assert p.returncode==0,(p.stdout,p.stderr)
             assert p.stdout.count("额度读取失败")==1,p.stdout
             assert "401 Unauthorized" in p.stdout,p.stdout
-            assert p.stdout.count("可重置次数: 2")==len(homes)-1,p.stdout
+            for i, scenario in enumerate(scenarios):
+                block = p.stdout.split(f"synthetic-{i}@example.com\n", 1)[1].split("\n\n", 1)[0]
+                if scenario == "auth":
+                    assert "额度读取失败" in block, block
+                    assert "重置卡:" not in block, block
+                else:
+                    expected = "—" if scenario in ("free", "free-no-quota", "all-windows") else "2"
+                    assert f"重置卡: {expected}张" in block, (scenario, block)
             print('PASS: packaged EXE reads the same synthetic profiles through fake RPC only')
         print('PASS: no reset detail lookup; cached catalog; one transient retry; legacy and stale catalog fallback; no auth retry')
 

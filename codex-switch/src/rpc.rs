@@ -40,6 +40,7 @@ impl AppServer {
         codex_home: &Path,
         overrides: &[String],
     ) -> Result<Self> {
+        crate::codex::validate_executable(executable)?;
         let mut command = Command::new(executable);
         for value in overrides {
             command.arg("-c").arg(value);

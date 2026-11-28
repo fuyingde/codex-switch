@@ -4,6 +4,8 @@ use windows_sys::Win32::Graphics::Gdi as gdi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+const WEBSITE_URL: &str = "https://www.imtr.cn/codex-switch/";
+
 pub(super) struct SettingsDialog {
     pub active: String,
     pub all: String,
@@ -15,8 +17,8 @@ pub(super) struct SettingsDialog {
     font: gdi::HFONT,
 }
 
-pub(super) fn form_rects(app: &App) -> [RECT; 9] {
-    let dialog = centered(WIDTH / 2, app.full_height / 2, 600, 322);
+pub(super) fn form_rects(app: &App) -> [RECT; 10] {
+    let dialog = centered(WIDTH / 2, app.full_height / 2, 720, 322);
     [
         dialog,
         box_rect(dialog.left + 126, dialog.top + 64, 66, 30),
@@ -26,7 +28,8 @@ pub(super) fn form_rects(app: &App) -> [RECT; 9] {
         box_rect(dialog.left + 126, dialog.top + 208, 144, 30),
         box_rect(dialog.left + 282, dialog.top + 208, 116, 30),
         box_rect(dialog.left + 202, dialog.top + 160, 66, 30),
-        box_rect(dialog.right - 330, dialog.bottom - 54, 124, 34),
+        box_rect(dialog.right - 450, dialog.bottom - 54, 124, 34),
+        box_rect(dialog.right - 310, dialog.bottom - 54, 104, 34),
     ]
 }
 
@@ -110,6 +113,10 @@ pub(super) fn open(app: &mut App) {
             SetFocus(app.hwnd);
         }
     }
+    dialogs_ui::open(app, dialogs_ui::Kind::Settings);
+    if app.dialog_motion.animating() {
+        set_edits_visible(app, false);
+    }
     unsafe {
         invalidate_rect(app.hwnd, std::ptr::null(), 0);
     }
@@ -166,6 +173,23 @@ pub(super) fn reposition(app: &mut App) {
 }
 
 pub(super) fn close(app: &mut App) {
+    if app.settings.is_none() {
+        return;
+    }
+    if let Some(form) = app.settings.as_mut() {
+        form.active = edit_text(form.edits[0], &form.active);
+        form.all = edit_text(form.edits[1], &form.all);
+        form.concurrency = edit_text(form.edits[2], &form.concurrency);
+    }
+    if dialogs_ui::close(app, dialogs_ui::Kind::Settings) {
+        set_edits_visible(app, false);
+        return;
+    }
+    close_immediately(app);
+}
+
+pub(super) fn close_immediately(app: &mut App) {
+    dialogs_ui::stop(app, dialogs_ui::Kind::Settings);
     if let Some(form) = app.settings.take() {
         // Results belong to the settings session that requested them. Keep the
         // network request and 24-hour clock running, but detach its old feedback.
@@ -261,6 +285,15 @@ pub(super) fn save(app: &mut App) {
 }
 
 pub(super) fn clicked(app: &mut App, x: i32, y: i32) {
+    clicked_with_opener(app, x, y, crate::login::open_url);
+}
+
+pub(super) fn clicked_with_opener(
+    app: &mut App,
+    x: i32,
+    y: i32,
+    open_url: impl FnOnce(&str) -> Result<()>,
+) {
     let rects = form_rects(app);
     if let Some(i) = [rects[5], rects[6]].iter().position(|r| point_in(r, x, y)) {
         if let Some(form) = app.settings.as_mut() {
@@ -281,6 +314,15 @@ pub(super) fn clicked(app: &mut App, x: i32, y: i32) {
         }
     } else if point_in(&rects[8], x, y) {
         updates_ui::manual(app);
+    } else if point_in(&rects[9], x, y) {
+        if let Err(error) = open_url(WEBSITE_URL) {
+            if let Some(form) = app.settings.as_mut() {
+                form.error = Some(format!("无法打开官方网站：{error}"));
+            }
+        }
+        unsafe {
+            invalidate_rect(app.hwnd, std::ptr::null(), 0);
+        }
     } else if point_in(&rects[3], x, y) {
         close(app);
     } else if point_in(&rects[4], x, y) {
@@ -310,6 +352,9 @@ pub(super) fn set_edits_visible(app: &App, visible: bool) {
 pub(super) fn keyboard(app: &mut App, key: u32) -> bool {
     if app.settings.is_none() {
         return false;
+    }
+    if app.dialog_motion.animating() {
+        return true;
     }
     match key {
         13 => {
@@ -380,7 +425,7 @@ pub(super) fn keyboard(app: &mut App, key: u32) -> bool {
 pub(super) fn paint(app: &App, canvas: Canvas<'_>) {
     let Some(form) = &app.settings else { return };
     let Some(fonts) = &app.fonts else { return };
-    let [dialog, active, all, cancel, save, tray, exit, concurrency, check_update] =
+    let [dialog, active, all, cancel, save, tray, exit, concurrency, check_update, website] =
         form_rects(app);
     unsafe {
         dim_overlay(canvas, WIDTH, app.full_height);
@@ -414,7 +459,7 @@ pub(super) fn paint(app: &App, canvas: Canvas<'_>) {
         }
         canvas.round(&rect, 6.0, 0xffffff, false);
         canvas.round(&rect, 6.0, LINE, true);
-        if form.edits[i].is_null() {
+        if form.edits[i].is_null() || app.dialog_motion.animating() {
             canvas.text(
                 fonts.body,
                 TEXT,
@@ -494,6 +539,7 @@ pub(super) fn paint(app: &App, canvas: Canvas<'_>) {
         &format!("当前版本号：{}", env!("CARGO_PKG_VERSION")),
     );
     updates_ui::paint_check_button(app, canvas, &check_update);
+    visual::button(canvas, fonts, &website, "官方网站", false);
     visual::button(canvas, fonts, &cancel, "取消", false);
     visual::button(canvas, fonts, &save, "保存", true);
 }

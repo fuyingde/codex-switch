@@ -1,5 +1,7 @@
 //! Test harness for the actual quota reader and UI pool. Never packaged.
 #![allow(dead_code)]
+#[path = "../src/codex.rs"]
+mod codex;
 #[path = "../src/rpc.rs"]
 mod rpc;
 #[path = "../src/usage.rs"]
@@ -40,7 +42,7 @@ fn main() {
             rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
         let output = match result {
             Ok(value) => {
-                serde_json::json!({"id":id,"five":value.five_hour_remaining,"weekly":value.weekly_remaining,"resets":value.reset_credits})
+                serde_json::json!({"id":id,"five":value.five_hour_remaining,"weekly":value.weekly_remaining,"resets":value.reset_credits,"plan":value.plan,"windows":value.windows.iter().map(|w| serde_json::json!({"limit":w.limit,"minutes":w.duration_minutes,"remaining":w.remaining,"resets":w.resets_at,"period":w.period_label,"detail":w.detail})).collect::<Vec<_>>()})
             }
             Err(error) => serde_json::json!({"id":id,"error":error}),
         };
